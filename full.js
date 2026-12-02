@@ -198,18 +198,15 @@ function slot(p) {
 }
 
 function billTable(vm) {
-  const rows = viewRows(vm).sort((a, b) => GROUP_ORDER.indexOf(groupOf(a, vm)) - GROUP_ORDER.indexOf(groupOf(b, vm)) || (a["Due date"] < b["Due date"] ? -1 : 1));
-  const prevM = monthName(addMonths(vm, -1), { month: "short" }), thisM = monthName(vm, { month: "short" });
-  let html = "", g = null;
+  const rows = viewRows(vm).sort(byDue);   // v4.3: due-date order (tblRegister[Sort]); paid rows stay in place
+  let html = "";
   for (const r of rows) {
-    const grp = groupOf(r, vm);
-    if (grp !== g) { g = grp; html += `<tr class="group ${grp === "Last month's bills" ? "last" : ""}"><td colspan="12">${esc(grp)}${grp === "Last month's bills" ? `<small>${prevM} bills paid with ${thisM} cash</small>` : ""}</td></tr>`; }
     const st = status(r), cm = r["Cash month"], nb = needsBalance(r);
     const flag = r.Source === "Debt" && (debtsById[r.ItemID] || {}).Flag === "Unexpected balance";
     const open = state.openRow === r.RowID, amtOpen = state.amtRow === r.RowID;
     html += `<tr>
       <td><span class="pill st ${st.c}">${esc(st.t)}</span>${flag && !hasTone(r) ? `<span class="flag" title="This card is set to $0 Balance but shows a balance">!</span>` : ""}</td>
-      <td><div class="b-name">${esc(r.Bill)} ${typeTag(r)}${autoTag(r)}</div><div class="b-detail">${esc(r.Detail || "")}</div><span class="mono-s detail-only">${esc(r.RowID)}</span></td>
+      <td><div class="b-name">${esc(r.Bill)} ${groupTag(r, vm)}${typeTag(r)}${autoTag(r)}</div><div class="b-detail">${esc(r.Detail || "")}</div><span class="mono-s detail-only">${esc(r.RowID)}</span></td>
       <td>${shortD(r["Due date"])}${r.Rule === "End of service month" ? `<div class="b-detail">pay by ${shortD(r["Pay by"])}</div>` : ""}</td>
       <td class="amt">${nb ? "—" : money(minOf(r))}</td>
       <td class="amt sug">${nb ? "—" : isPaid(r) ? money(r["Paid total"]) : money(sugOf(r))}<span class="sub">${nb ? "enter balance" : isPaid(r) ? (r["Paid date"] ? "paid" : "auto-paid") : isAutoBill(r) ? "auto pay" : isVarBill(r) ? amountBadge(r) : esc(basisOf(r))}</span>${knownDiff(r)}</td>
@@ -336,18 +333,32 @@ function viewFriday() {
   const vm = state.vm, picker = fridayPicker(vm), i = fridayInfo(state.fri.date);
   const lastBank = DB.tblCashLog.filter(c => c.Date && isVal(c["PNC balance"])).sort((a, b) => a.Date < b.Date ? 1 : -1)[0];
   const futurePay = i.date && i.state === "future" ? paycheckForm(i.date) : "";
-  let rows = "", g = null;
-  for (const d of i.cards) {
-    const cat = d["Expected category"], sv = i.saved[d.Name], prev = DB.tblCardLog.filter(l => l["Card or loan"] === d.Name && isVal(l.Balance) && l.Date < i.date).at(-1);
-    if (cat !== g) { g = cat; rows += `<tr class="group"><td colspan="7">${{ "Active": "Cards in use", "Balance Transfer": "Balance transfer", "$0 Balance": "Cards at $0 — type 0 to confirm" }[cat]}</td></tr>`; }
-    rows += `<tr>
+  let rows = "";
+  for (const grp of fridayGroups(i.cards)) {   // tblDebts row order; headings from FRIDAY_HEAD (Category now)
+    rows += `<tr class="group"><td colspan="7">${esc(grp.head)}</td></tr>`;
+    for (const d of grp.items) {
+      const cat = catOf(d), sv = i.saved[d.Name], prev = DB.tblCardLog.filter(l => l["Card or loan"] === d.Name && isVal(l.Balance) && l.Date < i.date).at(-1);
+      rows += `<tr>
         <td><b>${esc(d.Name)}</b>${cat === "Balance Transfer" ? `<div class="hint">${esc(btPlanText(d))}</div>` : ""}</td>
         <td><span class="pill ${cat === "Active" ? "info" : "muted"}">${esc(cat)}</span></td>
         <td class="r money">${prev ? money(prev.Balance) : "—"}<div class="hint">${prev ? shortD(prev.Date) : ""}</div></td>
         <td>${fridayField(i, `bal-${d.DebtID}`, `${d.Name} balance`, sv ? sv.Balance : null, "0 if $0")}</td>
         <td>${fridayField(i, `min-${d.DebtID}`, `${d.Name} minimum payment`, sv ? sv.Minimum : null, isVal(d["Latest minimum"]) ? `keep ${d["Latest minimum"]}` : "")}</td>
-        <td>${d["Due day"] ? `${d["Due day"]}th` : "—"}</td>
+        <td>${dueText(d["Due day"])}</td>
         <td class="hint">${esc(d.Flag || "")}</td></tr>`;
+    }
+  }
+  // Loans: read-only (balance comes from recorded payments) — no inputs, never saved by the Friday update.
+  for (const grp of fridayGroups(fridayLoans())) {
+    rows += `<tr class="group"><td colspan="7">${esc(grp.head)} <small class="hint">read-only — the balance comes from recorded payments</small></td></tr>`;
+    rows += grp.items.map(d => `<tr class="loan-ro">
+        <td><b>${esc(d.Name)}</b></td>
+        <td><span class="pill muted">${esc(catOf(d))}</span></td>
+        <td class="r money">—</td>
+        <td class="money">${isVal(d["Latest balance"]) ? money(d["Latest balance"]) : "—"}<div class="hint">latest balance</div></td>
+        <td class="hint">—</td>
+        <td>${dueText(d["Due day"])}</td>
+        <td class="hint">${esc(d.Flag || "")}</td></tr>`).join("");
   }
   return `${monthBar()}
   <section class="card card-pad">
@@ -356,7 +367,7 @@ function viewFriday() {
     ${i.date ? fridayBanner(i) : ""}
     ${futurePay ? `<div style="margin-top:12px">${futurePay}</div>` : ""}
   </section>
-  ${state.detailed ? DB.tblDebts.filter(d => d.Name && d["Expected category"] === "Balance Transfer").map(d => `<section class="card card-pad"><div class="card-head"><h2>${esc(d.Name)} · payment plan</h2><span class="hint">Detailed view only · balance to plan ${money(d["Balance to plan"])} · ${d["Months left"]} payments to ${esc(promoLabel(d))}</span></div>${btForm(d)}</section>`).join("") : ""}
+  ${state.detailed ? DB.tblDebts.filter(d => d.Name && catOf(d) === "Balance Transfer").map(d => `<section class="card card-pad"><div class="card-head"><h2>${esc(d.Name)} · payment plan</h2><span class="hint">Detailed view only · balance to plan ${money(d["Balance to plan"])} · ${d["Months left"]} payments to ${esc(promoLabel(d))}</span></div>${btForm(d)}</section>`).join("") : ""}
   ${i.state !== "future" ? `<form class="card card-pad" data-form="friday">
     <div class="statgrid" style="margin:0 0 16px">
       <div class="field">${esc(PNC_LABEL)}${fridayField(i, "bank", "PNC available balance", i.bank ? i.bank["PNC balance"] : null)}${midweekCard(i.bank)}</div>
@@ -635,8 +646,8 @@ window.addEventListener("resize", () => { if (state.view !== "story") return; cl
 
 /* ---------------- Debts */
 function viewDebts() {
-  const bt = DB.tblDebts.find(d => d["Expected category"] === "Balance Transfer");
-  const dad = DB.tblDebts.find(d => d["Expected category"] === "Loan");
+  const bt = DB.tblDebts.find(d => catOf(d) === "Balance Transfer");
+  const dad = DB.tblDebts.find(d => catOf(d) === "Loan");
   const sched = DB.tblDadSchedule, payoff = sched.find(s => s.Starting > 0 && s.Ending === 0);
   const original = (DB.tblDadHistory[0] || {}).Starting || (sched[0] || {}).Starting || 0;
   return `${monthBar()}
@@ -668,7 +679,7 @@ function viewDebts() {
   </section>
   <section class="card card-pad"><div class="card-head"><h2>All cards</h2><span class="hint">Balances from the latest Friday update</span></div>
     <div class="table-wrap"><table class="data"><thead><tr><th>Card</th><th>Set as</th><th class="r">APR</th><th class="r">Balance</th><th class="r">Minimum</th><th class="r">Due day</th><th>Flag</th></tr></thead><tbody>
-    ${DB.tblDebts.filter(d => d.Name && CARD_CATS.includes(d["Expected category"])).map(d => `<tr><td>${esc(d.Name)}</td><td><span class="pill ${d["Expected category"] === "Active" ? "info" : "muted"}">${esc(d["Expected category"])}</span></td><td class="r money">${d.APR === null ? "—" : (d.APR * 100).toFixed(2) + "%"}</td><td class="r money">${d["Latest balance"] === null ? "—" : money(d["Latest balance"])}</td><td class="r money">${money(d["Minimum used"])}</td><td class="r">${d["Due day"] ?? "—"}</td><td>${d.Flag ? `<span class="pill ${d.Flag === "Unexpected balance" ? "late" : "yellow"}">${esc(d.Flag)}</span>` : ""}</td></tr>`).join("")}
+    ${DB.tblDebts.filter(d => d.Name && CARD_CATS.includes(catOf(d))).map(d => `<tr><td>${esc(d.Name)}</td><td><span class="pill ${catOf(d) === "Active" ? "info" : "muted"}">${esc(catOf(d))}</span></td><td class="r money">${d.APR === null ? "—" : (d.APR * 100).toFixed(2) + "%"}</td><td class="r money">${d["Latest balance"] === null ? "—" : money(d["Latest balance"])}</td><td class="r money">${money(d["Minimum used"])}</td><td class="r">${dueText(d["Due day"])}</td><td>${d.Flag ? `<span class="pill ${d.Flag === "Unexpected balance" ? "late" : "yellow"}">${esc(d.Flag)}</span>` : ""}</td></tr>`).join("")}
     </tbody></table></div></section>`;
 }
 function lineChart(el, series, opts) {
@@ -685,7 +696,7 @@ function lineChart(el, series, opts) {
 }
 function drawBT() {
   const el = $("#btChart"); if (!el) return;
-  const bt = DB.tblDebts.find(d => d["Expected category"] === "Balance Transfer");
+  const bt = DB.tblDebts.find(d => catOf(d) === "Balance Transfer");
   const r = bt["Promo APR"] / 12, n = bt["Months left"];
   const proj = pay => { const pts = []; let b = bt["Latest balance"]; pts.push({ v: b }); for (let i = 0; i < n; i++) { b = Math.max(0, b * (1 + r) - pay); pts.push({ v: b }); } return pts; };
   const start = bt["Current month"] || monthKey(META.asOf);
@@ -718,9 +729,12 @@ function viewDetails() {
     ${DB.tblExportCardPlan.filter(c => c.RowID).map(c => `<tr><td>${c.Block}</td><td class="mono-s">${esc(c.RowID)}</td><td class="r money">${money(c["Extra placed"])}</td><td>${esc(c["Pay-from text"])}</td></tr>`).join("") || `<tr><td colspan="4" class="hint">No card extras in the plan.</td></tr>`}
     </tbody></table></div></section>
   <section class="card card-pad"><div class="card-head"><h2>Data connection</h2><span class="pill info">Dashboard ${VERSION}</span></div>
-    <p class="note" style="margin:0">Source: <b>${source.kind === "sample" ? "sample snapshot (preview)" : source.kind === "dialog" ? "live workbook, through the Excel panel" : "live workbook"}</b>. Dashboard ${VERSION}, built for <b>Gielarowski Financial Model (v6).xlsx</b> (v4 and v5 still work, without the saved payday plans). Reads tblExportMeta, tblExportPlan, tblExportCardPlan, tblExportHistory, tblExportCategory, tblExportChecks, tblExportStory, tblRegister, tblDebts, tblCardLog, tblCashLog, tblOther, tblPaychecks, tblMonths, tblDadHistory, tblDadSchedule, tblPlanLock and tblPaydayPlan (optional). Writes only: tblRegister payment input columns (matched by RowID) where Record allowed = TRUE or to correct a saved payment — never an auto pay row; tblRegister[Statement amount] alone through Set amount (unpaid Variable bills; never marks paid or locks); tblCardLog / tblCashLog input columns, matched by date (a correction replaces that Friday's row; calculated columns are never written); tblPaychecks[Actual amount]; tblDebts[BT payment mode, Fixed monthly payment]; new rows in tblOther; tblMonths[Month closed?]; <b>tblPlanLock</b> and <b>tblPaydayPlan — new rows only</b> (values, never formulas; existing rows are never edited or deleted). Payments are refused until the PNC balance is saved for that payday.</p></section>
-  <section class="card card-pad"><div class="card-head"><h2>What's new in ${VERSION}</h2><span class="hint">For Gielarowski Financial Model (v6) · v4.2 and v4.1 Nov 13, 2026 · v4 Oct 31, 2026</span></div>
+    <p class="note" style="margin:0">Source: <b>${source.kind === "sample" ? "sample snapshot (preview)" : source.kind === "dialog" ? "live workbook, through the Excel panel" : "live workbook"}</b>. Dashboard ${VERSION}, built for <b>Gielarowski Financial Model (v7).xlsx</b> (v4–v6 still work: v4/v5 without the saved payday plans, v6 without Money left PNC on). Reads tblExportMeta, tblExportPlan, tblExportCardPlan, tblExportHistory, tblExportCategory, tblExportChecks, tblExportStory, tblRegister, tblDebts, tblCardLog, tblCashLog, tblOther, tblPaychecks, tblMonths, tblDadHistory, tblDadSchedule, tblPlanLock and tblPaydayPlan (optional). Writes only: tblRegister payment input columns incl. Left PNC on (matched by RowID) where Record allowed = TRUE or to correct a saved payment — never an auto pay row; tblRegister[Statement amount] alone through Set amount (unpaid Variable bills; never marks paid or locks); tblCardLog / tblCashLog input columns, matched by date (a correction replaces that Friday's row; calculated columns are never written); tblPaychecks[Actual amount]; tblDebts[BT payment mode, Fixed monthly payment]; new rows in tblOther; tblMonths[Month closed?]; <b>tblPlanLock</b> and <b>tblPaydayPlan — new rows only</b> (values, never formulas; existing rows are never edited or deleted). Payments are refused until the PNC balance is saved for the latest payday on or before the payment date — or, for a payment dated after today, for today's payday.</p></section>
+  <section class="card card-pad"><div class="card-head"><h2>What's new in ${VERSION}</h2><span class="hint">For Gielarowski Financial Model (v7) · v4.3 Dec 1, 2026 · v4.2 and v4.1 Nov 13, 2026 · v4 Oct 31, 2026</span></div>
     <ol class="changes">
+      <li><b>v4.3 · Pay bills early:</b> a payment can be dated after today (e.g. recorded Fri 11/27 for Fri 12/4) and only needs today's Friday PNC entry. The payment form adds <b>Money left PNC on</b> (tblRegister[Left PNC on], optional, on/before today and the date paid; blank = the bank hasn't taken it yet). The workbook counts the cash on the earlier of the two dates. Such rows show a blue dashed <b>Scheduled</b> badge; once the money has left PNC they count as paid (Paid filter, paid counts), otherwise they stay in To do. Clear payment / Undo also clear Left PNC on.</li>
+      <li><b>v4.3 · Bills in due-date order:</b> the bill list (dashboard and panel) follows tblRegister[Sort] — no category headings; the category is a small tag after the bill name (Last month's bills in the carried-over colour).</li>
+      <li><b>v4.3 · New Friday update groups:</b> cards come in the tblDebts row order under Active · Expected $0 Balance — type 0 to confirm · Balance Transfer, using tblDebts[Category now] (falls back to Expected category). A read-only <b>Loans</b> group (Personal Loan, Student Loans) shows the latest balance and due day — no inputs, not part of "All card balances entered". Due days read 1st, 2nd, 3rd … and "last day" for 31.</li>
       <li><b>v4.2 · Plan vs actual on each payday card:</b> when the Friday update's PNC balance is saved, the panel saves that payday's plan to tblPaydayPlan (START = expected PNC before the paycheck, PAYCHECK, one row per planned bill). The card's Plan column shows it; the note lists what changed — paid early, paid more or less, not paid, still to pay, mid-week spending, one-off expenses.</li>
       <li><b>v4.2 · Payment gate:</b> Record payment / Mark paid wait until the PNC balance is saved for the latest payday on or before the payment date ("Friday update first"). The workbook enforces the same rule on Paid date / Extra paid date.</li>
       <li><b>v4.2 · Past paydays keep their Actual column</b> from the next Friday's tblCashLog row (Payments since, Paychecks since, Mid-week spend).</li>
@@ -757,12 +771,12 @@ document.addEventListener("click", async e => {
   if (act === "close-amount") { state.amtRow = null; render(); }
   if (act === "clear-amount") await clearAmount(t.dataset.id);
   if (act === "quick-pay") { row._paidToday = true; await writeRow(row, { "Paid date": META.asOf, "Paid amount": +row["Payday amount"] }, `Marked ${esc(row.Bill)} paid · ${money(row["Payday amount"])} on ${shortD(META.asOf)}`); }
-  if (act === "undo-row") { await writeRow(row, { "Paid date": null, "Paid amount": null }, `Cleared the payment for ${esc(row.Bill)}`); }
+  if (act === "undo-row") { await writeRow(row, { "Paid date": null, "Paid amount": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`); }
   if (act === "unlock-row") { state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) { f.scrollIntoView({ block: "center" }); f.querySelector("input").focus(); } }
   if (act === "pick-friday") { state.fri.date = t.dataset.date; state.fri.unlocked = false; render(); }
   if (act === "unlock-friday") { state.fri.unlocked = true; render(); const x = document.querySelector('[data-form="friday"] input'); if (x) x.focus(); }
   if (act === "lock-friday") { state.fri.unlocked = false; render(); }
-  if (act === "clear-row") { state.openRow = null; await writeRow(row, { "Paid date": null, "Paid amount": null, "Extra paid date": null, "Extra paid amount": null, "Reason if different": null }, `Cleared the payment for ${esc(row.Bill)}`); }
+  if (act === "clear-row") { state.openRow = null; await writeRow(row, { "Paid date": null, "Paid amount": null, "Extra paid date": null, "Extra paid amount": null, "Reason if different": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`); }
   if (act === "open-pay") { state.view = "month"; state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.scrollIntoView({ block: "center" }); }
   if (act === "pay-clear") await clearPaycheck(t.dataset.person, t.dataset.date);
   if (act === "pay-unlock") { state.fri.payUnlocked = t.dataset.date; render(); }

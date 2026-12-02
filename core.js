@@ -4,14 +4,15 @@
    The workbook is the engine. This code only reads the export/contract tables,
    shows them, and writes the few input columns listed below. No numbers live
    in this file; everything comes from the open workbook.
-   Dashboard v4.2 · built for Gielarowski Financial Model (v6).xlsx (the add-in reads whichever workbook is open;
+   Dashboard v4.3 · built for Gielarowski Financial Model (v7).xlsx (the add-in reads whichever workbook is open;
    v4 needs the v4 columns: tblRegister Badge tone / Record allowed / Autopay bill / story columns, tblExportStory, tblPlanLock).
 
    READS : tblExportMeta, tblExportPlan, tblExportCardPlan, tblExportHistory,
            tblExportCategory, tblExportChecks, tblExportStory, tblRegister, tblDebts, tblCardLog,
            tblCashLog, tblOther, tblPaychecks, tblMonths, tblDadHistory, tblDadSchedule, tblPlanLock,
            tblPaydayPlan (optional — v6 workbooks; older workbooks still load without it)
-   WRITES: tblRegister payment input columns (matched by RowID) — only where tblRegister[Record allowed] = TRUE
+   WRITES: tblRegister payment input columns (matched by RowID, incl. Left PNC on when the workbook has it — v7)
+           — only where tblRegister[Record allowed] = TRUE
            (or a saved payment being corrected), NEVER an auto pay row (tblRegister[Autopay bill] = TRUE);
            tblRegister[Statement amount] alone through "Set amount" (unpaid Variable bills; never touches
            Paid date/amount, never locks); tblCardLog / tblCashLog rows matched by Date (+ card) — a correction
@@ -20,8 +21,11 @@
            tblPlanLock — APPEND ONLY (values, never formulas; existing lock rows are never edited or deleted):
            the panel locks the Current month once, on load, when tblExportStory[Plan locked?] = FALSE;
            tblPaydayPlan — APPEND ONLY: the panel saves each payday's plan once, right after its PNC balance is saved.
-   PAYMENT GATE: a payment dated D is refused until the PNC balance is saved for the latest payday on or before D
+   PAYMENT GATE: a payment dated D is refused until the PNC balance is saved for the latest payday on or before
+           min(D, today) — a payment scheduled ahead (D after META.asOf) only needs TODAY's Friday PNC entry
            (the workbook enforces the same rule on This Month[Paid date] / [Extra paid date] with data validation).
+   PAY EARLY (v4.3): a payment dated after today is "Scheduled"; tblRegister[Left PNC on] (optional, ≤ today and
+           ≤ Paid date) is the day PNC actually took the money. The workbook uses Eff paid date = the earlier of the two.
 
    change = { table, rowId, values }                  → update one row by its key
           = { table, match:{col:value}, values, upsert } → update the matching row (or add it)
@@ -38,7 +42,7 @@
 
 const TABLES = ["tblExportMeta", "tblExportPlan", "tblExportCardPlan", "tblExportHistory", "tblExportCategory", "tblExportChecks", "tblExportStory",
   "tblRegister", "tblDebts", "tblCardLog", "tblCashLog", "tblOther", "tblPaychecks", "tblMonths", "tblDadHistory", "tblDadSchedule", "tblPlanLock"];
-const VERSION = "v4.2";   // dashboard version (shown on Model details); the cache key in the .html files is separate (?v=20261113-2)
+const VERSION = "v4.3";   // dashboard version (shown on Model details); the cache key in the .html files is separate (?v=20261127-1)
 /* Tables the dashboard can live without (older workbooks): loaded with getItemOrNullObject; a missing one reads as []. */
 const OPTIONAL_TABLES = ["tblPaydayPlan"];
 const ROW_KEY = { tblRegister: "RowID", tblMonths: "Month", tblDebts: "DebtID" };
@@ -51,7 +55,8 @@ const blankCell = v => v === null || v === undefined || v === "";
 const isBlankRow = (table, row) => (KEY_COLS[table] || Object.keys(row)).every(k => blankCell(row[k]));
 /* Columns the dashboard is allowed to write. Anything else is refused, so a bug here can never overwrite a formula. */
 const WRITABLE = {
-  tblRegister: ["Paid date", "Paid amount", "Extra paid date", "Extra paid amount", "Reason if different", "Notes", "Statement amount"],
+  tblRegister: ["Paid date", "Paid amount", "Extra paid date", "Extra paid amount", "Reason if different", "Notes", "Statement amount",
+    "Left PNC on"],                                        // v7: day PNC took the money for a payment scheduled ahead (optional)
   tblPaychecks: ["Actual amount"],                         // paycheck override for one payday (blank = expected)
   tblDebts: ["BT payment mode", "Fixed monthly payment"],  // balance-transfer plan switch (John, Detailed view only)
   tblMonths: ["Month closed?"],
@@ -208,18 +213,21 @@ const monthName = (key, o) => D(key).toLocaleDateString("en-US", o || { month: "
 const daysInMonth = key => { const d = D(key); return new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(); };
 const isoOf = (key, day) => key.slice(0, 8) + String(day).padStart(2, "0");
 const sum = (a, f) => a.reduce((s, x) => s + (+f(x) || 0), 0);
-const GROUP_ORDER = ["Last month's bills", "Housing", "Utilities", "Auto", "Insurance", "Debt — Loans", "Debt — Credit Cards", "Other"];
 const REASONS = ["Seasonal / usage", "Price or rate change", "One-time charge", "Paid early (timing)", "Paid late (timing)", "Extra debt payment", "Budget estimate off", "Other — see note"];
 
 let DB, META, debtsById, plan, paydays, adjust = {}, undoStack = [];
 const state = { view: "month", vm: null, openRow: null, amtRow: null, cat: null, detailed: false, fri: { date: null, unlocked: false } };
 
-/* A month cell can arrive as a serial number when its column is formatted General (tblRegister[Story cash month]). */
+/* A month/date cell can arrive as a serial number when its column is formatted General
+   (tblRegister[Story cash month]; tblRegister[Left PNC on] on older rows). */
 const asIso = v => (typeof v === "number" && v > 0) ? serialToIso(v) : v;
 const round2 = v => Math.round((+v || 0) * 100) / 100;
 function index() {
   META = Object.fromEntries(DB.tblExportMeta.map(r => [r.Key, r.Value]));
-  DB.tblRegister.forEach(r => { if ("Story cash month" in r) r["Story cash month"] = asIso(r["Story cash month"]); });
+  DB.tblRegister.forEach(r => {
+    if ("Story cash month" in r) r["Story cash month"] = asIso(r["Story cash month"]);
+    if ("Left PNC on" in r) r["Left PNC on"] = asIso(r["Left PNC on"]);   // older rows may hold a serial number
+  });
   DB.tblExportStory = DB.tblExportStory || []; DB.tblPlanLock = DB.tblPlanLock || [];
   if (!("_hasPaydayPlan" in DB)) DB._hasPaydayPlan = Array.isArray(DB.tblPaydayPlan);   // the full view gets DB from the panel, flag included
   DB.tblPaydayPlan = DB.tblPaydayPlan || [];
@@ -298,16 +306,22 @@ const TONES = ["red", "orange", "yellow", "blue", "green", "purple", "none"];
 const hasTone = r => "Badge tone" in r;
 const toneOf = r => TONES.includes(r["Badge tone"]) ? r["Badge tone"] : "none";
 /* Colour on the This Month sheet's palette (app.css --pal-*). Badge tone has fewer colours than the sheet, so the
-   workbook's own Status text splits two of them: red = "OVERDUE…" → late, else due today/tomorrow; yellow =
-   "Needs Paid…" → needs paid, else due in 6–10 days. Text only — still no date math here. Counts keep using toneOf. */
+   workbook's own Status text splits three of them: red = "OVERDUE…" → late, else due today/tomorrow; yellow =
+   "Needs Paid…" → needs paid, else due in 6–10 days; blue = "Scheduled …" → paid ahead, else auto pay.
+   Text only — still no date math here. Counts keep using toneOf. */
 const PAL = { red: "today", orange: "soon", yellow: "near", blue: "planned", green: "paid", purple: "balance", none: "none" };
 const palOf = r => {
   const t = toneOf(r), s = String(r.Status || "");
   if (t === "red" && s.startsWith("OVERDUE")) return "late";
   if (t === "yellow" && s.startsWith("Needs Paid")) return "needs";
+  if (t === "blue" && s.startsWith("Scheduled")) return "sched";   // v4.3: paid ahead (Paid date after today), not auto pay
   return PAL[t];
 };
-const isPaid = r => !!r.Applies && (hasTone(r) ? toneOf(r) === "green"
+/* Paid ahead (v4.3, John's call): a "Scheduled …" row (blue) whose money has already left PNC (Remaining = 0, from the
+   workbook) counts as paid — Paid filter, paid counts, amount shown as paid — but keeps its blue Scheduled badge.
+   Not yet taken from PNC (Remaining > 0) → still To do. */
+const isSchedTaken = r => toneOf(r) === "blue" && String(r.Status || "").startsWith("Scheduled") && isVal(r.Remaining) && +r.Remaining <= 0;
+const isPaid = r => !!r.Applies && (hasTone(r) ? toneOf(r) === "green" || isSchedTaken(r)
   : isVal(r.Status) ? String(r.Status).startsWith("Paid") : (isAutopaid(r) || (r.Remaining <= 0 && (+r["Paid total"] || 0) > 0)));
 /* ---- Auto pay (v4): the bank drafts it; the model counts it paid on the draft date. Shown, never written to. */
 const isAutoBill = r => r["Autopay bill"] === true;
@@ -317,6 +331,10 @@ const recordOk = r => !isAutoBill(r) && (("Record allowed" in r) ? r["Record all
 const canUnlock = r => !!r["Paid date"] && !isAutoBill(r);
 const needsBalance = r => hasTone(r) ? r.Status === "Enter balance" : (r.Source === "Debt" && !r["Paid date"] && (debtsById[r.ItemID] || {}).Flag === "Needs Friday balance");
 const effDate = r => ("Eff paid date" in r) ? r["Eff paid date"] : r["Paid date"];
+/* tblRegister[Left PNC on] (v7 workbooks): written only when the open workbook has the column, so older workbooks
+   (v4–v6 without it) still record and clear payments. */
+const hasLeftCol = () => reg().length > 0 && "Left PNC on" in reg()[0];
+const leftPncClear = () => hasLeftCol() ? { "Left PNC on": null } : {};
 const effAmt = r => ("Eff paid date" in r) ? (isVal(r["Eff paid date"]) ? +r["Eff paid amount"] || 0 : 0) : (+r["Paid amount"] || 0);
 const autoTag = r => isAutoBill(r) ? `<span class="tag autopay" title="Auto pay: the bank drafts it on the due date and the model counts it paid then. Nothing to record.">Auto pay</span>`
   : isAutopaid(r) ? `<span class="tag auto" title="Autopay: counted as paid on the due date.">Autopaid</span>` : "";
@@ -351,6 +369,15 @@ function inView(r, vm) {
 }
 const viewRows = vm => reg().filter(r => inView(r, vm));
 const groupOf = (r, vm) => r.Month < vm ? "Last month's bills" : r.Category;
+/* Bills list order (v4.3): tblRegister[Sort] is the workbook's due-date order key (earliest first, ties handled there);
+   Due date only breaks a tie on older workbooks. No category grouping — the category is a small tag after the name. */
+const byDue = (a, b) => (+a.Sort || 0) - (+b.Sort || 0) || String(a["Due date"]).localeCompare(String(b["Due date"]));
+function groupTag(r, vm) {
+  const g = groupOf(r, vm); if (!g) return "";
+  const last = g === "Last month's bills";
+  const tip = last ? ` title="${monthName(addMonths(vm, -1), { month: "short" })} bill paid with ${monthName(vm, { month: "short" })} cash"` : "";
+  return `<span class="tag grp${last ? " last" : ""}"${tip}>${esc(g)}</span>`;
+}
 /* Money paid out between two dates — Eff paid date / Eff paid amount (includes autopaid bills, like the Export totals) + extra payments. */
 const paidInRange = (a, b) => sum(reg(), r => { const d = effDate(r); return ((d && d >= a && d <= b) ? effAmt(r) : 0) + ((r["Extra paid date"] && r["Extra paid date"] >= a && r["Extra paid date"] <= b) ? +r["Extra paid amount"] || 0 : 0); });
 const otherSpent = (a, b) => sum(DB.tblOther, o => o.Status === "Spent" && o.Date >= a && o.Date <= b ? o.Amount : 0);
@@ -387,23 +414,41 @@ const storyRow = vm => DB.tblExportStory.find(s => s.Month === vm) || null;
 const statusMark = x => `<span class="smark ${x.on ? "on" : x.step ? "step" : ""}" title="Fills in automatically" aria-label="${x.on ? "Done" : x.step ? "Your step" : "Not done yet"}">${x.on ? "✓" : x.step ? "→" : ""}</span>`;
 /* Key for the due-date colours (same scale in the panel, the full view and the This Month sheet). */
 const statusKey = () => { const r = +META.soonRedDays || 1, o = +META.soonOrangeDays, y = +META.soonYellowDays;
-  return `<div class="stkey" aria-label="What the colours mean"><span>Colours:</span><span class="pill st t-red p-late">Overdue</span><span class="pill st t-red p-today">Due within ${r} day${r === 1 ? "" : "s"}</span><span class="pill st t-orange p-soon">Due in ${r + 1}–${o} days</span><span class="pill st t-yellow p-near">Due in ${o + 1}–${y} days</span><span class="pill st t-yellow p-needs">Needs paid (scheduled)</span><span class="pill st t-blue p-planned">Auto pay</span><span class="pill st t-purple p-balance">Enter card balance</span><span class="pill st t-none">Upcoming</span><span class="pill st t-green p-paid">Paid</span></div>`; };
+  return `<div class="stkey" aria-label="What the colours mean"><span>Colours:</span><span class="pill st t-red p-late">Overdue</span><span class="pill st t-red p-today">Due within ${r} day${r === 1 ? "" : "s"}</span><span class="pill st t-orange p-soon">Due in ${r + 1}–${o} days</span><span class="pill st t-yellow p-near">Due in ${o + 1}–${y} days</span><span class="pill st t-yellow p-needs">Needs paid (scheduled)</span><span class="pill st t-blue p-planned">Auto pay</span><span class="pill st t-blue p-sched">Scheduled (paid ahead)</span><span class="pill st t-purple p-balance">Enter card balance</span><span class="pill st t-none">Upcoming</span><span class="pill st t-green p-paid">Paid</span></div>`; };
 const keyLine = () => `<p class="keyline"><span><i class="k-in"></i>You type here</span><span><i class="smark on">✓</i>Fills in automatically</span><span>🔒 Saved — unlock to change</span></p>`;
 
 /* Checklists (panel and full view) */
 /* ---- Cards on the Friday update: every switched-on card, every Friday (a $0 card is entered as 0).
-   Order: Active, then Balance Transfer, then $0 Balance; within each, highest latest saved balance first. */
-const CARD_CATS = ["Active", "Balance Transfer", "$0 Balance"];
-function latestSaved(name, onOrBefore) {
-  return DB.tblCardLog.filter(l => l["Card or loan"] === name && isVal(l.Balance) && (!onOrBefore || l.Date <= onOrBefore))
-    .reduce((best, l) => (!best || l.Date >= best.Date) ? l : best, null);
+   Category = tblDebts[Category now] (calculated, v7), falling back to [Expected category] on older workbooks.
+   Order = tblDebts TABLE ROW ORDER (the workbook keeps it in display order); headings from FRIDAY_HEAD.
+   Loans are shown READ-ONLY (their balance comes from recorded payments): never written by saveFriday and never
+   counted in "All card balances entered". */
+const catOf = d => d["Category now"] || d["Expected category"];
+const CARD_CATS = ["Active", "$0 Balance", "Balance Transfer"];
+const LOAN_CATS = ["Loan", "Student Loan"];
+const FRIDAY_HEAD = { "Active": "Active", "$0 Balance": "Expected $0 Balance — type 0 to confirm",
+  "Balance Transfer": "Balance Transfer", "Loan": "Loans", "Student Loan": "Loans" };
+function fridayCards(date) {   // date: kept for callers; the list no longer depends on it
+  return DB.tblDebts.filter(d => d.Name && d.Show === "Yes" && CARD_CATS.includes(catOf(d)));
 }
-function fridayCards(date) {
-  return DB.tblDebts.filter(d => d.Name && d.Show === "Yes" && CARD_CATS.includes(d["Expected category"]))
-    .map(d => ({ d, bal: +((latestSaved(d.Name, date) || {}).Balance) || 0 }))
-    .sort((a, b) => CARD_CATS.indexOf(a.d["Expected category"]) - CARD_CATS.indexOf(b.d["Expected category"]) || b.bal - a.bal)
-    .map(x => x.d);
+function fridayLoans() {
+  return DB.tblDebts.filter(d => d.Name && d.Show === "Yes" && LOAN_CATS.includes(catOf(d)));
 }
+/* Groups by heading TEXT (so Loan + Student Loan share "Loans"), in order of first appearance; rows keep table order. */
+function fridayGroups(list) {
+  const out = [];
+  list.forEach(d => { const head = FRIDAY_HEAD[catOf(d)] || catOf(d); let g = out.find(x => x.head === head);
+    if (!g) out.push(g = { head, items: [] }); g.items.push(d); });
+  return out;
+}
+/* Due day as text: blank → "—", 31 → "last day", else 1st, 2nd, 3rd, 4th … 11th, 12th, 13th, 21st, 22nd, 23rd. */
+const dueText = n => {
+  if (n === null || n === undefined || n === "") return "—";
+  const v = +n; if (!Number.isInteger(v)) return String(n);
+  if (v === 31) return "last day";
+  const t = v % 100, sfx = t >= 11 && t <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" }[v % 10] || "th");
+  return `${v}${sfx}`;
+};
 function fridayRoutine() {
   const cards = fridayCards();
   const weekAgo = new Date(D(META.asOf) - 6 * 864e5).toISOString().slice(0, 10);
@@ -516,9 +561,10 @@ const hasSnapTable = () => !!(DB && DB._hasPaydayPlan);
 const snapOf = date => (DB.tblPaydayPlan || []).filter(s => s.Payday === date);
 const cashOn = date => DB.tblCashLog.filter(c => c.Date === date && isVal(c["PNC balance"])).at(-1) || null;
 const paydayOn = date => { const p = paydays.filter(x => x.date <= date); return p.length ? p.at(-1).date : null; };
-/* Payment gate: a payment dated `date` needs the PNC balance saved for the latest payday on or before that date. */
+/* Payment gate: a payment dated `date` needs the PNC balance saved for the latest payday on or before that date —
+   or, for a payment scheduled ahead (date after today), only TODAY's Friday PNC entry (v4.3). */
 function payGate(date) {
-  const p = paydayOn(date);
+  const p = paydayOn(date > META.asOf ? META.asOf : date);
   if (!p || cashOn(p)) return null;
   return `Do the Friday update for ${shortD(p)} first (PNC balance) — then you can record payments.`;
 }
@@ -839,13 +885,15 @@ function payForm(r) {
   const chk = payCheck(r, total0), id = esc(r.RowID);
   const isBill = r.Source === "Bill", v = isBill ? varianceCheck(blankCell(amt) ? null : total0, r.Budget) : null, over = !!v && v.state === "over";
   const gate = payGate(META.asOf);
+  const date0 = hasFirst ? r["Paid date"] : auto ? effDate(r) : META.asOf;
   return `${gate ? `<p class="errbox" style="margin:6px 0">✕ ${esc(gate)} A payment dated before this payday can still be saved.</p>` : ""}${hasFirst ? `<p class="lockbar editing" style="margin:6px 0"><span><b>Unlocked.</b> Saving replaces the saved payment; it locks again after you save.</span></p>` : ""}
   <div class="payarea">${payGuide(r)}
   <form class="payform" data-form="pay" data-id="${id}">
     ${isVarBill(r) ? `<p class="kn-line" style="margin:0;width:100%">${isKnown(r) ? `Known amount <b class="money">${money(knownAmt(r))}</b>${amountBadge(r)}` : `No known amount yet — using the ${money(r.Budget)} budget estimate.`} ${amountBtn(r, "linkish")}</p>` : ""}
     ${auto && !hasFirst ? `<p class="lockbar open" style="margin:0;width:100%"><span><b>Autopaid</b> on ${shortD(effDate(r))} for ${money(effAmt(r))} (the budget). Enter the real amount if it was different.</span></p>` : ""}
-    <label class="field">Date paid<input type="date" id="pf-date-${id}" name="date" value="${hasFirst ? r["Paid date"] : auto ? effDate(r) : META.asOf}" required></label>
+    <label class="field">Date paid<input type="date" id="pf-date-${id}" name="date" value="${date0}" required></label>
     <label class="field">Amount paid<input type="number" step="0.01" min="0" id="pf-amt-${id}" name="amount" value="${amt}" required class="${chk.block ? "bad" : ""}"></label>
+    ${hasLeftCol() ? `<label class="field leftpnc" ${showLeftPnc(r, date0) ? "" : "hidden"}>Money left PNC on<input type="date" id="pf-left-${id}" name="leftpnc" max="${META.asOf}" value="${r["Left PNC on"] || META.asOf}"><span class="fhint">blank = the bank hasn't taken it yet</span></label>` : ""}
     ${isBill ? `<label class="field why-field" ${over ? "" : "hidden"}>Reason if different<select id="pf-reason-${id}" name="reason"><option value="">—</option>${REASONS.map(x => `<option ${over && r["Reason if different"] === x ? "selected" : ""}>${x}</option>`).join("")}</select></label>` : ""}
     <label class="field note ${isBill ? "why-field" : ""}" ${isBill && !over ? "hidden" : ""}>Note<input type="text" id="pf-note-${id}" name="note" value="${esc(!isBill || over ? r.Notes || "" : "")}" placeholder="optional"></label>
     ${hasFirst ? `<label class="field">Extra payment<input type="number" step="0.01" min="0" id="pf-extra-${id}" name="extra" value="${r["Extra paid amount"] || ""}" placeholder="0.00"></label>` : ""}
@@ -854,6 +902,13 @@ function payForm(r) {
     <div class="form-actions"><button class="btn primary" type="submit" ${chk.block ? "disabled" : ""}>Save</button><button class="btn" type="button" data-act="close-row">Cancel</button>${hasFirst ? `<button class="btn ghost" type="button" data-act="clear-row" data-id="${id}">Clear payment</button>` : ""}</div>
     ${isBill ? `<p class="form-msg ${v.state}" id="pf-msg-${id}" aria-live="polite">${esc(varianceMessage(v, r.Budget))}</p>` : ""}
   </form></div>`;
+}
+/* "Money left PNC on" (v4.3): shown for a payment dated after today (scheduled ahead) or a row that already has one. */
+const showLeftPnc = (r, date) => (isVal(date) && date > META.asOf) || isVal(r["Left PNC on"]);
+function leftPncUi(f) {
+  const box = f.querySelector(".leftpnc"); if (!box) return;
+  const row = reg().find(r => r.RowID === f.dataset.id); if (!row) return;
+  box.hidden = !showLeftPnc(row, f.querySelector('[name="date"]').value);
 }
 /* Live check while typing; the "Use" buttons fill the amount. */
 function recheckPay(f) {
@@ -892,6 +947,7 @@ function varianceUi(f, row) {
   return v;
 }
 document.addEventListener("input", e => { const f = e.target.closest('form[data-form="pay"]'); if (f && (e.target.name === "amount" || e.target.name === "extra")) recheckPay(f); });
+["input", "change"].forEach(ev => document.addEventListener(ev, e => { const f = e.target.closest('form[data-form="pay"]'); if (f && e.target.name === "date") leftPncUi(f); }));
 document.addEventListener("click", e => {
   const b = e.target.closest('[data-act="fill-amt"]'); if (!b) return;
   const f = b.closest(".payarea").querySelector('form[data-form="pay"]'); if (!f) return;
@@ -906,13 +962,27 @@ async function submitPay(f) {
   if (recheckPay(f).block) return;
   const v = row.Source === "Bill" ? varianceCheck(total, row.Budget) : null, over = !!v && v.state === "over";
   if (over && !reason) { const m = $(`#pf-msg-${CSS.escape(row.RowID)}`); m.className = "form-msg over"; m.textContent = varianceMessage(v, row.Budget); m.style.fontWeight = "600"; const s = f.querySelector('[name="reason"]'); if (s) s.focus(); return; }
+  // Money left PNC on (v7 workbooks): a payment dated after today takes the form's date (blank = not taken yet);
+  // dated today or earlier, the row keeps its saved Left PNC on only if it is on/before the paid date.
+  const date = fd.get("date");
+  let left;
+  if (hasLeftCol()) {
+    if (date > META.asOf) {
+      left = isVal(fd.get("leftpnc")) ? fd.get("leftpnc") : null;
+      const bad = left && left > META.asOf ? `"Money left PNC on" can't be after today (${shortD(META.asOf)}).`
+        : left && left > date ? `"Money left PNC on" can't be after the date paid (${shortD(date)}).` : "";
+      if (bad) { f.querySelector(".pf-check").innerHTML = `<div class="errbox">✕ ${esc(bad)} Fix the date, or leave it blank if the bank hasn't taken the money yet.</div>`; const el = f.querySelector('[name="leftpnc"]'); if (el) el.focus(); return; }
+    } else left = isVal(row["Left PNC on"]) && row["Left PNC on"] <= date ? row["Left PNC on"] : null;
+  }
   // Bills within the threshold save Reason and Note as blanks.
-  const values = { "Paid date": fd.get("date"), "Paid amount": amount, "Notes": (v && !over) ? null : (fd.get("note") || null) };
+  const values = { "Paid date": date, "Paid amount": amount, "Notes": (v && !over) ? null : (fd.get("note") || null) };
+  if (hasLeftCol()) values["Left PNC on"] = left;
   if (row.Source === "Bill") values["Reason if different"] = over ? reason : null;
   // Recording a payment never changes the known amount — unless the "Also change the known amount" box is ticked.
   const updKnown = isKnown(row) && fd.get("updknown") && Math.abs(total - knownAmt(row)) >= 0.005;
   if (updKnown) values["Statement amount"] = Math.round(total * 100) / 100;
-  if (f.querySelector('[name="extra"]')) { values["Extra paid amount"] = extra; values["Extra paid date"] = extra ? fd.get("date") : null; }
+  if (f.querySelector('[name="extra"]')) { values["Extra paid amount"] = extra; values["Extra paid date"] = extra ? date : null; }
   state.openRow = null;
-  await writeRow(row, values, `Saved ${esc(row.Bill)} · ${money(total)} on ${shortD(fd.get("date"))}${updKnown ? " · known amount updated" : ""}`);
+  const when = date > META.asOf ? `scheduled for ${shortD(date)}${left ? ` · left PNC ${shortD(left)}` : " · not taken from PNC yet"}` : `on ${shortD(date)}`;
+  await writeRow(row, values, `Saved ${esc(row.Bill)} · ${money(total)} ${when}${updKnown ? " · known amount updated" : ""}`);
 }

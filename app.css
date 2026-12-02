@@ -592,3 +592,17 @@ td.over { background: var(--pal-over-bg); }
 .pv-note b { color: var(--pal-title); font-weight: 600; }
 .pv-none { margin: 4px 0 0; font-size: 12px; color: var(--pal-help); }
 .btn.gate { background: var(--pal-needs-bg); color: var(--pal-needs-ink); border-color: transparent; font-weight: 600; white-space: nowrap; }
+
+/* ===================================================================== v4.3 (Dec 1, 2026) — pay early, due-date order, Friday groups */
+/* Scheduled (paid ahead): the Auto pay (planned) colours + a dashed border in the planned ink, so it reads differently from Auto pay. */
+.pill.st.p-sched { background: var(--pal-planned-bg); color: var(--pal-planned-ink); border: 1px dashed var(--pal-planned-ink); }
+/* Category tag after the bill name (the bill list has no category headings any more). */
+.tag.grp { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1.6; vertical-align: middle; white-space: nowrap; font-family: var(--sans); background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--line-soft); }
+.tag.grp.last { background: var(--pal-last-bg); color: var(--pal-last-ink); border-color: transparent; }
+/* "Money left PNC on" field hint */
+.field .fhint { font-size: 11px; font-weight: 500; color: var(--ink-3); }
+/* Friday update: read-only Loans group */
+.data tr.loan-ro td { color: var(--ink-2); }
+.data tr.group td small.hint { font-weight: 500; margin-left: 6px; }
+.p-ro-val { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; background: var(--surface-2); border-radius: 8px; padding: 6px 8px; font-size: 12px; }
+.p-ro-val b { font-weight: 600; color: var(--ink); }

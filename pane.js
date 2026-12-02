@@ -73,14 +73,19 @@ function paneFriday() {
       <div class="p-cr-name"><b>${esc(d.Name)}</b><span class="hint">${prev ? `${money(prev.Balance)} on ${shortD(prev.Date)}` : "no earlier balance"}</span></div>
       <label class="p-in">Balance${fridayField(i, `bal-${d.DebtID}`, `${d.Name} balance`, sv ? sv.Balance : null, "0 if $0")}</label>
       <label class="p-in">Minimum${fridayField(i, `min-${d.DebtID}`, `${d.Name} minimum`, sv ? sv.Minimum : null, isVal(d["Latest minimum"]) ? `keep ${d["Latest minimum"]}` : "")}</label>
-      ${d["Expected category"] === "Balance Transfer" ? `<div class="bt-ro">${esc(btPlanText(d))}<small>Only John changes this (full dashboard ▸ Detailed).</small></div>` : ""}
+      ${catOf(d) === "Balance Transfer" ? `<div class="bt-ro">${esc(btPlanText(d))}<small>Only John changes this (full dashboard ▸ Detailed).</small></div>` : ""}
     </div>`; };
-  let cardsHtml = "", g = null;
-  for (const d of i.cards) {
-    const cat = d["Expected category"];
-    if (cat !== g) { g = cat; cardsHtml += `<div class="p-subhead">${{ "Active": "Cards in use", "Balance Transfer": "Balance transfer", "$0 Balance": "Cards at $0 — type 0 to confirm" }[cat]}</div>`; }
-    cardsHtml += row(d);
+  let cardsHtml = "";
+  for (const grp of fridayGroups(i.cards)) {   // tblDebts row order; headings from FRIDAY_HEAD (Category now)
+    cardsHtml += `<div class="p-subhead">${esc(grp.head)}</div>`;
+    cardsHtml += grp.items.map(row).join("");
   }
+  // Loans: read-only (balance comes from recorded payments) — no inputs, never saved by the Friday update.
+  const loanGroups = fridayGroups(fridayLoans());   // one "Loans" group (Loan + Student Loan); the card title is its heading
+  const loansHtml = loanGroups.map(grp => `${loanGroups.length > 1 ? `<div class="p-subhead">${esc(grp.head)}</div>` : ""}${grp.items.map(d => `<div class="p-card-row p-loan-ro">
+      <div class="p-cr-name"><b>${esc(d.Name)}</b>${isVal(d["Due day"]) ? `<span class="hint">due ${dueText(d["Due day"])}</span>` : ""}</div>
+      <div class="p-ro-val"><span class="hint">Latest balance</span><b class="money">${isVal(d["Latest balance"]) ? money(d["Latest balance"]) : "—"}</b></div>
+    </div>`).join("")}`).join("");
   const pcs = i.date ? paycheckRows(i.date, i.editable) : "";
   return `<div class="p-monthnav"><button class="icon-btn" data-act="prev-month" aria-label="Previous month">‹</button><b>${monthName(vm)}</b><button class="icon-btn" data-act="next-month" aria-label="Next month">›</button></div>
   ${picker}
@@ -97,20 +102,23 @@ function paneFriday() {
       <p class="hint p-pad-x" style="margin:-2px 0 6px">Current balance and minimum, before paying. Type 0 for a card at $0.</p>
       ${cardsHtml}
     </section>
+    ${loansHtml ? `<section class="p-card">
+      <h3 class="p-h p-pad-x">${esc(loanGroups.length === 1 ? loanGroups[0].head : "Loans")}</h3>
+      <p class="hint p-pad-x" style="margin:-2px 0 6px">Nothing to type — the balance comes from the payments you record.</p>
+      ${loansHtml}
+    </section>` : ""}
     ${i.editable ? `<div class="p-sticky"><button class="btn primary wide" type="submit">Save Friday update</button></div>` : ""}
   </form>`;
 }
 
 function paneBills() {
   const vm = state.vm;
-  let rows = viewRows(vm).sort((a, b) => GROUP_ORDER.indexOf(groupOf(a, vm)) - GROUP_ORDER.indexOf(groupOf(b, vm)) || (a["Due date"] < b["Due date"] ? -1 : 1));
+  let rows = viewRows(vm).sort(byDue);   // v4.3: due-date order (tblRegister[Sort]); paid rows stay in place
   const counts = { todo: rows.filter(r => r.Remaining > 0 || needsBalance(r)).length, paid: rows.filter(isPaid).length, all: rows.length };
   if (state.billFilter === "todo") rows = rows.filter(r => r.Remaining > 0 || needsBalance(r));
   if (state.billFilter === "paid") rows = rows.filter(isPaid);
-  let html = "", g = null;
+  let html = "";
   for (const r of rows) {
-    const grp = groupOf(r, vm);
-    if (grp !== g) { g = grp; html += `<li class="p-group ${grp === "Last month's bills" ? "last" : ""}">${esc(grp)}</li>`; }
     const st = status(r), amtOpen = state.amtRow === r.RowID, open = state.openRow === r.RowID || amtOpen, nb = needsBalance(r);
     // Auto pay rows are shown but can't be opened (never written to). Other rows open the payment form when the
     // workbook allows recording (Record allowed) or to unlock a saved payment.
@@ -118,7 +126,7 @@ function paneBills() {
     html += `<li class="p-bill ${open ? "open" : ""} ${isAutoBill(r) ? "auto" : ""}">
       <button class="p-bill-btn" ${act} aria-expanded="${open}">
         <span class="pill st ${st.c}">${esc(st.t)}</span>
-        <span class="p-bill-name">${esc(r.Bill)} ${typeTag(r)}${autoTag(r)}<small>${isAutoBill(r) ? `${esc(r["Pay from"] || "")} · nothing to record` : r["Paid date"] ? `🔒 Paid ${shortD(r["Paid date"])} · ${open ? "unlocked" : "tap to unlock"}` : `due ${shortD(r["Due date"])} · ${esc(r["Pay from"] || "")}`}</small></span>
+        <span class="p-bill-name">${esc(r.Bill)} ${groupTag(r, vm)}${typeTag(r)}${autoTag(r)}<small>${isAutoBill(r) ? `${esc(r["Pay from"] || "")} · nothing to record` : r["Paid date"] ? `🔒 Paid ${shortD(r["Paid date"])} · ${open ? "unlocked" : "tap to unlock"}` : `due ${shortD(r["Due date"])} · ${esc(r["Pay from"] || "")}`}</small></span>
         ${isPaid(r) ? `<span class="amts"><span class="sug">${money(r["Paid total"])}</span><span class="sub">${varText(r) ? esc(varText(r)) : r["Paid date"] ? "paid" : "auto-paid"}</span></span>`
           : nb ? `<span class="amts"><span class="sub">enter balance</span></span>`
           : `<span class="amts"><span class="sug">${money(sugOf(r))}</span><span class="sub">${typeOf(r) === "Card" ? `min <b>${money(minOf(r))}</b>` : isVarBill(r) ? amountBadge(r) : esc(basisOf(r))}</span>${knownDiff(r)}</span>`}
@@ -208,14 +216,14 @@ document.addEventListener("click", async e => {
   if (act === "clear-amount") { await clearAmount(t.dataset.id); sendData(); }
   if (act === "show-row") await ExcelSource.select("tblRegister", row.RowID);
   if (act === "quick-pay") { row._paidToday = true; await writeRow(row, { "Paid date": META.asOf, "Paid amount": +row["Payday amount"] }, `Marked ${esc(row.Bill)} paid · ${money(row["Payday amount"])}`); }
-  if (act === "undo-row") await writeRow(row, { "Paid date": null, "Paid amount": null }, `Cleared the payment for ${esc(row.Bill)}`);
+  if (act === "undo-row") await writeRow(row, { "Paid date": null, "Paid amount": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`);
   if (act === "unlock-row") { state.pane = "bills"; state.vm = row.Month < monthKey(META.asOf) ? monthKey(META.asOf) : state.vm; state.billFilter = "paid"; state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.scrollIntoView({ block: "center" }); }
   if (act === "open-pay") { state.pane = "bills"; state.vm = row.Month < monthKey(META.asOf) ? monthKey(META.asOf) : state.vm; state.billFilter = "todo"; state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.scrollIntoView({ block: "center" }); }
   if (act === "pay-clear") { await clearPaycheck(t.dataset.person, t.dataset.date); sendData(); }
   if (act === "pick-friday") { state.fri.date = t.dataset.date; state.fri.unlocked = false; render(); }
   if (act === "unlock-friday") { state.fri.unlocked = true; render(); const x = document.querySelector('[data-form="friday"] input'); if (x) x.focus(); }
   if (act === "lock-friday") { state.fri.unlocked = false; render(); }
-  if (act === "clear-row") { state.openRow = null; await writeRow(row, { "Paid date": null, "Paid amount": null, "Extra paid date": null, "Extra paid amount": null, "Reason if different": null }, `Cleared the payment for ${esc(row.Bill)}`); }
+  if (act === "clear-row") { state.openRow = null; await writeRow(row, { "Paid date": null, "Paid amount": null, "Extra paid date": null, "Extra paid amount": null, "Reason if different": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`); }
   if (act === "close-month") await closeMonth(t.dataset.month);
   if (["quick-pay", "undo-row", "clear-row", "close-month"].includes(act)) sendData();
 });
