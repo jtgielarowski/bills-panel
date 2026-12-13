@@ -1,18 +1,18 @@
 /* =============================================================================
    Bills & Paychecks — Excel side panel
-   Narrow, guided view of the weekly job: what to pay today, the Friday update,
+   Narrow, guided view of the weekly job: what to pay today, the Weekly update,
    and recording payments. "Open full dashboard" opens the complete dashboard in
    a large Excel window. Shared logic lives in core.js.
    ============================================================================= */
 "use strict";
-state.pane = "today";      // today | friday | bills
+state.pane = "today";      // today | weekly | bills
 state.billFilter = "todo"; // todo | paid | all
 let fullDialog = null;
 
 /* ------------------------------------------------------------------ render */
 function render() {
   document.querySelectorAll(".p-tab").forEach(t => t.setAttribute("aria-selected", String(t.dataset.pane === state.pane)));
-  const v = { today: paneToday, friday: paneFriday, bills: paneBills }[state.pane];
+  const v = { today: paneToday, weekly: paneWeekly, bills: paneBills }[state.pane];
   $("#app").innerHTML = keyLine() + v();
   const fails = +META.checksFailing || 0, warns = +META.checksWarning || 0;
   $("#pStatus").innerHTML = `<span>${fmtD(META.asOf, { weekday: "short", month: "short", day: "numeric" })}</span>
@@ -21,17 +21,19 @@ function render() {
 
 const pKpi = (label, value, sub, cls = "") => `<div class="p-kpi"><div class="kpi-label">${label}</div><div class="p-kpi-v ${cls}">${value}</div><div class="p-kpi-s">${sub}</div></div>`;
 
+const isPaydayP = d => paydays.some(p => p.date === d);
 function paneToday() {
   const vm = monthKey(META.asOf), k = kpis(vm), cur = META.currentPayday, curPlan = planFor(cur);
   const payRows = reg().filter(r => (+r["Payday amount"] || 0) > 0 || (effDate(r) === META.asOf && isPaid(r)));
   const toPay = payRows.filter(r => r.Remaining > 0), toMark = toPay.filter(r => !isAutoBill(r));
-  const routine = fridayRoutine();
+  const routine = weeklyRoutine();
   const nextP = META.nextPayday, nextRows = reg().filter(r => r["Planned date"] === nextP && r.Remaining > 0);
   const planAmt = r => (+r["Remaining must"] || 0) + (+r["Extra planned"] || 0), nextPlan = planFor(nextP);
   const eom = endOfMonth(vm);
   return `
+  ${lateBlock(true)}
   <section class="p-card payday">
-    <div class="payday-head"><h2>Pay today · ${fmtD(cur, { weekday: "short", month: "short", day: "numeric" })}</h2><span>${toMark.length ? `${toMark.length} to pay` : "All done"}${toPay.length > toMark.length ? ` · ${toPay.length - toMark.length} auto pay` : ""}</span></div>
+    <div class="payday-head"><h2>Pay today · ${isPaydayP(cur) ? "payday" : "from"} ${dmd(cur)}</h2><span>${toMark.length ? `${toMark.length} to pay` : "All done"}${toPay.length > toMark.length ? ` · ${toPay.length - toMark.length} auto pay` : ""}</span></div>
     ${payRows.length ? `<ul class="p-list">${payRows.map(r => {
       const done = r.Remaining <= 0, st = status(r);
       return `<li class="${done ? "done" : ""}">
@@ -44,8 +46,8 @@ function paneToday() {
   </section>
 
   <section class="p-card p-pad">
-    <h3 class="p-h">Friday steps</h3>
-    <ul class="checklist">${routine.map((x, i) => `<li>${statusMark(x)}<div><div class="ck-label">${x.label}</div><div class="ck-note">${i < 2 && !x.on ? `<button class="linkish" data-act="go-pane" data-pane="friday">Do it now →</button>` : x.note.replace(" tab", "")}</div></div></li>`).join("")}</ul>
+    <h3 class="p-h">This week's steps <small class="hint">${esc(weekLabel(META.asOf))}</small></h3>
+    <ul class="checklist">${routine.map((x, i) => `<li>${statusMark(x)}<div><div class="ck-label">${x.label}</div><div class="ck-note">${i < 2 && !x.on ? `<button class="linkish" data-act="go-pane" data-pane="weekly">Do it now →</button>` : x.note.replace(" tab", "")}</div></div></li>`).join("")}</ul>
   </section>
 
   <section class="p-kpis" aria-label="Key numbers">
@@ -56,7 +58,7 @@ function paneToday() {
   </section>
 
   <details class="p-card p-pad p-more">
-    <summary><span>Next payday · ${shortD(nextP)}</span><span class="money">${nextRows.length} bills · ${money(nextPlan ? planOut(nextPlan) : sum(nextRows, planAmt), 0)}</span></summary>
+    <summary><span>Next payday · ${dmd(nextP)}</span><span class="money">${nextRows.length} bills · ${money(nextPlan ? planOut(nextPlan) : sum(nextRows, planAmt), 0)}</span></summary>
     <ul class="p-mini">${nextRows.map(r => `<li><span>${esc(r.Bill)}${autoTag(r)} <span class="pill st ${status(r).c}">${esc(status(r).t)}</span></span><span class="money">${money(planAmt(r))}</span></li>`).join("") || "<li>Nothing planned yet.</li>"}</ul>
   </details>
 
@@ -67,38 +69,42 @@ function paneToday() {
   </details>`;
 }
 
-function paneFriday() {
-  const vm = state.vm, picker = fridayPicker(vm), i = fridayInfo(state.fri.date);
+function paneWeekly() {
+  const vm = state.vm, picker = weekPicker(vm), i = weeklyInfo(state.wk.date);
   const row = d => { const sv = i.saved[d.Name], prev = DB.tblCardLog.filter(l => l["Card or loan"] === d.Name && isVal(l.Balance) && l.Date < i.date).at(-1); return `<div class="p-card-row">
-      <div class="p-cr-name"><b>${esc(d.Name)}</b><span class="hint">${prev ? `${money(prev.Balance)} on ${shortD(prev.Date)}` : "no earlier balance"}</span></div>
-      <label class="p-in">Balance${fridayField(i, `bal-${d.DebtID}`, `${d.Name} balance`, sv ? sv.Balance : null, "0 if $0")}</label>
-      <label class="p-in">Minimum${fridayField(i, `min-${d.DebtID}`, `${d.Name} minimum`, sv ? sv.Minimum : null, isVal(d["Latest minimum"]) ? `keep ${d["Latest minimum"]}` : "")}</label>
+      <div class="p-cr-name"><b>${esc(d.Name)}</b><span class="hint">${prev ? `${money(prev.Balance)} on ${dmd(prev.Date)}` : "no earlier balance"}</span></div>
+      <label class="p-in">Balance${weeklyField(i, `bal-${d.DebtID}`, `${d.Name} balance`, sv ? sv.Balance : null, "0 if $0")}</label>
+      <label class="p-in">Minimum${weeklyField(i, `min-${d.DebtID}`, `${d.Name} minimum`, sv ? sv.Minimum : null, isVal(d["Latest minimum"]) ? `keep ${d["Latest minimum"]}` : "")}</label>
       ${catOf(d) === "Balance Transfer" ? `<div class="bt-ro">${esc(btPlanText(d))}<small>Only John changes this (full dashboard ▸ Detailed).</small></div>` : ""}
     </div>`; };
   let cardsHtml = "";
-  for (const grp of fridayGroups(i.cards)) {   // tblDebts row order; headings from FRIDAY_HEAD (Category now)
+  for (const grp of weeklyGroups(i.cards)) {   // tblDebts row order; headings from WEEKLY_HEAD (Category now)
     cardsHtml += `<div class="p-subhead">${esc(grp.head)}</div>`;
     cardsHtml += grp.items.map(row).join("");
   }
-  // Loans: read-only (balance comes from recorded payments) — no inputs, never saved by the Friday update.
-  const loanGroups = fridayGroups(fridayLoans());   // one "Loans" group (Loan + Student Loan); the card title is its heading
+  // Loans: read-only (balance comes from recorded payments) — no inputs, never saved by the weekly update.
+  const loanGroups = weeklyGroups(weeklyLoans());   // one "Loans" group (Loan + Student Loan); the card title is its heading
   const loansHtml = loanGroups.map(grp => `${loanGroups.length > 1 ? `<div class="p-subhead">${esc(grp.head)}</div>` : ""}${grp.items.map(d => `<div class="p-card-row p-loan-ro">
       <div class="p-cr-name"><b>${esc(d.Name)}</b>${isVal(d["Due day"]) ? `<span class="hint">due ${dueText(d["Due day"])}</span>` : ""}</div>
       <div class="p-ro-val"><span class="hint">Latest balance</span><b class="money">${isVal(d["Latest balance"]) ? money(d["Latest balance"]) : "—"}</b></div>
     </div>`).join("")}`).join("");
-  const pcs = i.date ? paycheckRows(i.date, i.editable) : "";
+  const pcs = i.date ? paycheckCard(i, true) : "";
   return `<div class="p-monthnav"><button class="icon-btn" data-act="prev-month" aria-label="Previous month">‹</button><b>${monthName(vm)}</b><button class="icon-btn" data-act="next-month" aria-label="Next month">›</button></div>
+  ${lateBlock(true)}
+  <h3 class="p-h p-wk-head">${esc(weeklyHeading(i))}</h3>
+  ${checksBlock()}
   ${picker}
-  <form data-form="friday" class="p-stack">
-    ${i.date ? fridayBanner(i) : ""}
+  ${i.state === "future" ? `<div class="p-stack">${i.date ? weeklyBanner(i) : ""}${pcs ? `<section class="p-card p-pad">${pcs}</section>` : ""}</div>` : `<form data-form="weekly" class="p-stack">
+    ${i.date ? weeklyBanner(i) : ""}
+    <section class="p-card p-pad">${weeklyDateField(i)}</section>
     <section class="p-card p-pad">
-      <label class="p-in big">${esc(PNC_LABEL)}${fridayField(i, "bank", "PNC available balance", i.bank ? i.bank["PNC balance"] : null)}</label>
+      <label class="p-in big">${esc(PNC_LABEL)}${weeklyField(i, "bank", "PNC available balance", i.bank ? i.bank["PNC balance"] : null)}</label>
       <p class="hint" style="margin:6px 0 0">The plan expected ${money(META.expectedBankToday)} today.</p>
       ${midweekCard(i.bank)}
     </section>
-    ${pcs ? `<section class="p-card p-pad"><h3 class="p-h">Paychecks this Friday</h3>${pcs}<p class="hint" style="margin:6px 0 0">Only if a paycheck was different. Blank = the expected amount.</p></section>` : ""}
+    ${pcs ? `<section class="p-card p-pad">${pcs}</section>` : ""}
     <section class="p-card">
-      <h3 class="p-h p-pad-x">Every card, every Friday</h3>
+      <h3 class="p-h p-pad-x">Every card, every week</h3>
       <p class="hint p-pad-x" style="margin:-2px 0 6px">Current balance and minimum, before paying. Type 0 for a card at $0.</p>
       ${cardsHtml}
     </section>
@@ -107,8 +113,8 @@ function paneFriday() {
       <p class="hint p-pad-x" style="margin:-2px 0 6px">Nothing to type — the balance comes from the payments you record.</p>
       ${loansHtml}
     </section>` : ""}
-    ${i.editable ? `<div class="p-sticky"><button class="btn primary wide" type="submit">Save Friday update</button></div>` : ""}
-  </form>`;
+    ${i.editable ? `<div class="p-sticky"><button class="btn primary wide" type="submit">Save weekly update</button></div>` : ""}
+  </form>`}`;
 }
 
 function paneBills() {
@@ -122,7 +128,7 @@ function paneBills() {
     const st = status(r), amtOpen = state.amtRow === r.RowID, open = state.openRow === r.RowID || amtOpen, nb = needsBalance(r);
     // Auto pay rows are shown but can't be opened (never written to). Other rows open the payment form when the
     // workbook allows recording (Record allowed) or to unlock a saved payment.
-    const act = nb ? `data-act="go-pane" data-pane="friday"` : (recordOk(r) || canUnlock(r)) ? `data-act="open-row" data-id="${esc(r.RowID)}"` : `data-id="${esc(r.RowID)}" aria-disabled="true"`;
+    const act = nb ? `data-act="go-pane" data-pane="weekly"` : (recordOk(r) || canUnlock(r)) ? `data-act="open-row" data-id="${esc(r.RowID)}"` : `data-id="${esc(r.RowID)}" aria-disabled="true"`;
     html += `<li class="p-bill ${open ? "open" : ""} ${isAutoBill(r) ? "auto" : ""}">
       <button class="p-bill-btn" ${act} aria-expanded="${open}">
         <span class="pill st ${st.c}">${esc(st.t)}</span>
@@ -202,7 +208,7 @@ document.addEventListener("click", async e => {
   const act = t.dataset.act, row = t.dataset.id ? reg().find(r => r.RowID === t.dataset.id) : null;
   if (act === "go-pane") { state.pane = t.dataset.pane; state.openRow = null; render(); window.scrollTo({ top: 0 }); }
   if (act === "refresh") { await guarded(async () => { await reload(); }); render(); sendData(); toast("Refreshed from the workbook."); if (await autoLockPlan()) { render(); sendData(); } if (await autoSnapPlan()) { render(); sendData(); } }
-  if (act === "go-friday") { state.pane = "friday"; state.openRow = null; render(); window.scrollTo({ top: 0 }); }
+  if (act === "go-weekly" || act === "go-friday") { state.pane = "weekly"; state.openRow = null; render(); window.scrollTo({ top: 0 }); }
   if (act === "open-full") openFull("month");
   if (act === "open-details") openFull("details");
   if (act === "prev-month" || act === "next-month") { state.vm = addMonths(state.vm, act === "prev-month" ? -1 : 1); state.openRow = null; await refreshData(); render(); }
@@ -219,10 +225,10 @@ document.addEventListener("click", async e => {
   if (act === "undo-row") await writeRow(row, { "Paid date": null, "Paid amount": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`);
   if (act === "unlock-row") { state.pane = "bills"; state.vm = row.Month < monthKey(META.asOf) ? monthKey(META.asOf) : state.vm; state.billFilter = "paid"; state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.scrollIntoView({ block: "center" }); }
   if (act === "open-pay") { state.pane = "bills"; state.vm = row.Month < monthKey(META.asOf) ? monthKey(META.asOf) : state.vm; state.billFilter = "todo"; state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.scrollIntoView({ block: "center" }); }
-  if (act === "pay-clear") { await clearPaycheck(t.dataset.person, t.dataset.date); sendData(); }
-  if (act === "pick-friday") { state.fri.date = t.dataset.date; state.fri.unlocked = false; render(); }
-  if (act === "unlock-friday") { state.fri.unlocked = true; render(); const x = document.querySelector('[data-form="friday"] input'); if (x) x.focus(); }
-  if (act === "lock-friday") { state.fri.unlocked = false; render(); }
+  if (act === "pay-clear") { await clearPaycheck(JSON.parse(t.dataset.key)); sendData(); }
+  if (act === "pick-week") { pickWeek(t.dataset.week); render(); }
+  if (act === "unlock-weekly") { state.wk.unlocked = true; render(); const x = document.querySelector('[data-form="weekly"] input[type="number"]'); if (x) x.focus(); }
+  if (act === "lock-weekly") { state.wk.unlocked = false; render(); }
   if (act === "clear-row") { state.openRow = null; await writeRow(row, { "Paid date": null, "Paid amount": null, "Extra paid date": null, "Extra paid amount": null, "Reason if different": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`); }
   if (act === "close-month") await closeMonth(t.dataset.month);
   if (["quick-pay", "undo-row", "clear-row", "close-month"].includes(act)) sendData();
@@ -232,7 +238,8 @@ document.addEventListener("submit", async e => {
   const f = e.target;
   if (f.dataset.form === "pay") await submitPay(f);
   if (f.dataset.form === "amount") await submitAmount(f);
-  if (f.dataset.form === "friday") await saveFriday(new FormData(f), fridayInfo(state.fri.date));
+  if (f.dataset.form === "weekly") await saveWeekly(new FormData(f), weeklyInfo(state.wk.date));
+  if (f.dataset.form === "latepay") await saveLatePay(f);
   sendData();
 });
 

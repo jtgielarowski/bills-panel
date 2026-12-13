@@ -6,7 +6,7 @@ function render() {
   $("#modeDetailed").setAttribute("aria-pressed", String(state.detailed));
   $("#sampleBanner").hidden = source.kind !== "sample";
   $("#closeFull").hidden = source.kind !== "dialog";
-  const v = { month: viewMonth, friday: viewFriday, spending: viewSpending, budget: viewBudget, story: viewStory, debts: viewDebts, details: viewDetails }[state.view];
+  const v = { month: viewMonth, weekly: viewWeekly, spending: viewSpending, budget: viewBudget, story: viewStory, debts: viewDebts, details: viewDetails }[state.view];
   $("#app").dataset.view = state.view;   // lets app.css style one view (Monthly Story) without touching the others
   $("#app").innerHTML = v();
   if (state.view === "month") drawCashBuild();
@@ -38,14 +38,15 @@ function viewMonth() {
   const payRows = reg().filter(r => (+r["Payday amount"] || 0) > 0 || (effDate(r) === META.asOf && isPaid(r)));
   const isCurrentMonth = monthKey(cur) === vm || monthKey(META.asOf) === vm;
   const curPlan = planFor(cur);
-  const routine = fridayRoutine();
+  const routine = weeklyRoutine();
   const eom = endOfMonth(vm);
   const complete = eom.every(x => x.on);
   return `
   ${monthBar()}
+  ${lateBlock(false)}
   <section class="today-grid">
     <div class="card payday">
-      <div class="payday-head"><h2>Pay this Friday · ${fmtD(cur, { month: "short", day: "numeric" })}</h2><span>${payRows.filter(r => r.Remaining > 0 && !isAutoBill(r)).length} to pay${payRows.some(r => r.Remaining > 0 && isAutoBill(r)) ? ` · ${payRows.filter(r => r.Remaining > 0 && isAutoBill(r)).length} auto pay` : ""}</span></div>
+      <div class="payday-head"><h2>${isPayday(cur) ? "Pay this payday" : "Pay now"} · ${dmd(cur)}</h2><span>${payRows.filter(r => r.Remaining > 0 && !isAutoBill(r)).length} to pay${payRows.some(r => r.Remaining > 0 && isAutoBill(r)) ? ` · ${payRows.filter(r => r.Remaining > 0 && isAutoBill(r)).length} auto pay` : ""}</span></div>
       ${payRows.length ? `<ul class="payday-list">${payRows.map(r => {
         const done = r.Remaining <= 0, st = status(r);
         return `<li class="${done ? "done" : ""}">
@@ -61,7 +62,7 @@ function viewMonth() {
     </div>
     <div class="stack">
       <div class="card card-pad">
-        <div class="card-head"><h2>Friday routine</h2><span class="hint">${fmtD(cur)}</span></div>
+        <div class="card-head"><h2>This week's routine</h2><span class="hint">${esc(weekLabel(META.asOf))}</span></div>
         <ul class="checklist">${routine.map(x => `<li>${statusMark(x)}<div><div class="ck-label">${x.label}</div><div class="ck-note">${x.note}</div></div></li>`).join("")}</ul>
       </div>
       <div class="card card-pad">
@@ -81,12 +82,12 @@ function viewMonth() {
     ${kpi("Bills paid", `${k.paidN} of ${k.total}`, "Includes last month's leftovers", "Green rows in the bill list.")}
     ${kpi("Needs attention", `${k.late} urgent`, `${k.soon} more due soon`, "Red badges (urgent) and orange badges (due soon) below. Yellow, blue and green never count.", k.late ? "v-bad" : "")}
     ${kpi("Lowest balance ahead", money(k.low ? k.low["Cash after"] : null), k.low ? `${fmtD(k.low.Payday)} · cushion ${money(META.cushion, 0)} ${k.low["Cash after"] >= META.cushion ? "✓" : "— short"}` : "", "The tightest point between now and the end of next month.", k.low && k.low["Cash after"] < META.cushion ? "v-bad" : "v-good")}
-    ${kpi("Mid-week spend", money(k.midweek), midweekSub(k.midweek), "PNC money spent between Fridays that isn't a recorded bill (from the Friday PNC entries). Not part of the bill totals.")}
+    ${kpi("Mid-week spend", money(k.midweek), midweekSub(k.midweek), "PNC money spent between weekly updates that isn't a recorded bill (from the weekly PNC entries). Not part of the bill totals.")}
   </section>
 
   <section class="card card-pad">
     <div class="card-head"><h2>Paycheck plan</h2><span class="hint">Each payday pays the bills planned for it. Cash carries forward. Never plans below the ${money(META.cushion, 0)} cushion.</span></div>
-    <div class="plan-grid">${paydaysIn(vm).map(slot).join("") || `<p class="empty">No paydays this month.</p>`}</div>
+    <div class="plan-grid">${planSlots(vm).map(slot).join("") || `<p class="empty">No paydays this month.</p>`}</div>
   </section>
 
   <section class="card card-pad">
@@ -102,16 +103,29 @@ function viewMonth() {
     ${carriedBox(vm)}
   </section>`;
 }
+/* Paycheck plan cards for a month (v4.4): every Valid tblExportPlan row in the month (the engine's checkpoints — the
+   paydays, plus the anchor when the latest weekly update fell on a day that isn't a payday) and the month's other
+   paydays (earlier ones that dropped out of the plan, later ones past the look-ahead). Who is paid comes from tblPaychecks. */
+const isPayday = d => paydays.some(p => p.date === d);
+function planSlots(vm) {
+  const by = {};
+  paydaysIn(vm).forEach(p => { by[p.date] = p; });
+  plan.filter(r => monthKey(r.Payday) === vm && !by[r.Payday]).forEach(r => { by[r.Payday] = { date: r.Payday, people: new Set(), amount: +r["Money in"] || 0 }; });
+  return Object.values(by).sort((a, b) => a.date < b.date ? -1 : 1);
+}
+/* The next plan stop after a date: the next payday or plan checkpoint (the workbook's Actual paid window). */
+const nextStop = d => [...paydays.map(x => x.date), ...plan.map(r => r.Payday)].filter(x => x > d).sort()[0] || null;
 /* Mid-week spend for the month (tblExportHistory) — shown on its own, never added to bill totals. */
 const midweekOf = vm => { const h = DB.tblExportHistory.find(x => x.Month === vm); return h && isVal(h["Mid-week spend"]) ? +h["Mid-week spend"] : null; };
-const midweekSub = v => v === null ? "Needs two Friday PNC entries" : v > 0.005 ? "spent more than recorded" : v < -0.005 ? "more cash than expected" : "matches what was recorded";
+const midweekSub = v => v === null ? "Needs two weekly PNC entries" : v > 0.005 ? "spent more than recorded" : v < -0.005 ? "more cash than expected" : "matches what was recorded";
 const kpi = (label, value, sub, cap, cls = "") => `<div class="card kpi"><div class="kpi-label">${label}</div><div class="kpi-value ${cls}">${value}</div><div class="kpi-sub">${sub}</div><div class="kpi-cap">${cap}</div></div>`;
 
 /* Plan vs actual for one payday (v4.2).
-   Plan   = the snapshot saved at that payday's Friday update (tblPaydayPlan: START, PAYCHECK, one row per planned bill);
+   Plan   = the snapshot saved at that payday's weekly update (tblPaydayPlan: START, PAYCHECK, one row per planned bill);
             no snapshot → the engine's chained plan (tblExportPlan) for paydays still ahead, "—" for paydays already done.
    Actual = tblExportPlan[Actual start / Actual paid / Actual cash after] while the payday is in the plan; once it has
-            dropped off (a later PNC entry exists), the next Friday's tblCashLog row closes the week:
+            dropped off (a later PNC entry exists), the next weekly tblCashLog row closes the week (only when the PNC
+            entry was dated on the payday itself, as with the Oct–Nov Friday entries; otherwise "—"):
             start = PNC balance that payday, bills = next row [Payments since], cash after = next PNC − next [Paychecks since]. */
 function paydayActual(p, pl) {
   const av = col => pl && isVal(pl[col]) ? +pl[col] : null;
@@ -123,7 +137,7 @@ function paydayActual(p, pl) {
 /* Why actual differs from the saved plan: one bullet per kind of action. For the current payday, "still to pay" uses
    tblRegister[Payday amount] (what the engine still has on this payday). The bullet amounts add up to plan − actual. */
 function planVsActual(p, snap, act) {
-  const next = paydays.find(x => x.date > p.date), end = next ? next.date : "9999-12-31", cur = act.live;
+  const end = nextStop(p.date) || "9999-12-31", cur = act.live;
   const inWin = d => isVal(d) && d >= p.date && d < end;
   const planned = {}, items = {};
   snap.filter(x => x.Key !== "START" && x.Key !== "PAYCHECK").forEach(x => { planned[x.Key] = (planned[x.Key] || 0) + (+x["Planned amount"] || 0); items[x.Key] = x.Item; });
@@ -153,15 +167,15 @@ function planVsActual(p, snap, act) {
   diff.forEach(([id, v, pl, d]) => b.push(`<b>Paid ${d > 0 ? "more" : "less"} than planned:</b> ${nm(id)} ${money(v)} vs ${money(pl)} planned (${d > 0 ? "+" : "−"}${money(Math.abs(d))})`));
   if (skipped.length) b.push(`<b>Planned but not paid this payday:</b> ${list(skipped, ([id, v]) => `${nm(id)} ${money(v)}`)}`);
   if (still.length) b.push(`<b>Still to pay:</b> ${list(still, ([id, v]) => `${nm(id)} ${money(v)}${autoNote(id)}`)}`);
-  if (Math.abs(gap) >= 0.005) b.push(gap > 0 ? `<b>Mid-week spending:</b> PNC was ${money(gap)} below what the plan expected at the Friday update.` : `<b>More cash than expected:</b> PNC was ${money(-gap)} above what the plan expected at the Friday update.`);
+  if (Math.abs(gap) >= 0.005) b.push(gap > 0 ? `<b>Mid-week spending:</b> PNC was ${money(gap)} below what the plan expected at the weekly update.` : `<b>More cash than expected:</b> PNC was ${money(-gap)} above what the plan expected at the weekly update.`);
   if (other >= 0.005) b.push(`<b>One-off expenses:</b> ${money(other)} (Other Expenses)`);
   if (!cur && Math.abs(act.during) >= 0.005) b.push(act.during > 0 ? `<b>Mid-week spending during the week:</b> ${money(act.during)}` : `<b>More cash than expected during the week:</b> ${money(-act.during)}`);
   return b.length ? `<ul class="pv-note">${b.map(x => `<li>${x}</li>`).join("")}</ul>` : `<ul class="pv-note"><li>Went to plan.</li></ul>`;
 }
 function slot(p) {
   const pl = planFor(p.date), who = whoOf(p);
-  const next = paydays.find(x => x.date > p.date);
-  const actual = paidInRange(p.date, next ? new Date(D(next.date) - 864e5).toISOString().slice(0, 10) : isoOf(monthKey(p.date), daysInMonth(monthKey(p.date))));
+  const next = nextStop(p.date);
+  const actual = paidInRange(p.date, next ? addDays(next, -1) : isoOf(monthKey(p.date), daysInMonth(monthKey(p.date))));
   const after = pl ? pl["Cash after"] : null;
   const received = p.date <= META.asOf;
   const snap = snapOf(p.date), sv = k => { const x = snap.find(s => s.Key === k); return x ? +x["Planned amount"] || 0 : null; };
@@ -177,7 +191,8 @@ function slot(p) {
       n: reg().filter(r => r["Planned date"] === p.date && r.Remaining > 0).length };
   }
   const act = received ? paydayActual(p, pl) : null;
-  const pnc = !!act && !!cashOn(p.date);
+  // The paycheck is already inside a PNC balance entered on/after this date (the plan's Money in is then 0) → "incl."
+  const pnc = received && !!pncOnOrAfter(p.date) && !(pl && +pl["Money in"] > 0);
   const aBills = act ? money(act.paid) : received ? money(actual) : "—";
   const st = !pl ? (p.date < META.currentPayday ? ["closed", "Done — see Actual"] : ["muted", "Beyond the look-ahead"])
     : after < META.cushion ? ["short", `Short by ${money(META.cushion - after, 0)}`] : ["", `OK · ${money(after - META.cushion, 0)} above cushion`];
@@ -185,10 +200,10 @@ function slot(p) {
   if (snap.length && act) note = planVsActual(p, snap, act);
   else if (received && !snap.length && act) note = `<p class="pv-none">Plan wasn't saved for this payday${hasSnapTable() ? "" : " (needs the v6 workbook)"}.</p>`;
   return `<div class="slot">
-    <div class="slot-head ${who}"><b>${fmtD(p.date)}</b><span class="who ${who}">${esc(peopleLabel(p.people))}</span></div>
+    <div class="slot-head ${who.cls}"><b>${dmd(p.date)}</b><span class="who ${who.cls}">${esc(who.label)}</span></div>
     <table><thead><tr><th></th><th>Plan</th><th>Actual</th></tr></thead><tbody>
       <tr><td>Starting cash</td><td>${plan && plan.start !== null ? money(plan.start) : "—"}</td><td>${act ? money(act.start) : "—"}</td></tr>
-      <tr><td>+ Paycheck</td><td>${money(plan ? plan.pay : p.amount)}</td><td>${pnc ? `<span class="incl" title="Already in your PNC balance for this payday, so it isn't added again">incl.</span>` : received ? money(p.amount) : "—"}</td></tr>
+      <tr><td>+ Paycheck</td><td>${money(plan ? plan.pay : p.amount)}</td><td>${pnc ? `<span class="incl" title="Already in the PNC balance you entered, so it isn't added again">incl.</span>` : received ? money(p.amount) : "—"}</td></tr>
       <tr><td>− Bills${plan ? ` (${plan.n})` : ""}</td><td>${plan ? money(plan.bills) : "—"}</td><td>${aBills}</td></tr>
       <tr class="total"><td>Cash after</td><td>${plan && plan.after !== null ? money(plan.after) : "—"}</td><td>${act ? money(act.after) : "—"}</td></tr>
     </tbody></table>
@@ -215,7 +230,7 @@ function billTable(vm) {
       <td class="detail-only mono-s">${esc(r.Rule || "")}<br>must ${money(r["Remaining must"])} · extra ${money(r["Extra planned"])}${+r["Extra unfunded"] > 0 ? ` · unfunded ${money(r["Extra unfunded"])}` : ""}</td>
       <td>${cm ? `<span class="auto-chip" title="Fills in automatically from the paid or planned date">${monthName(cm, { month: "short" })} cash</span>` : `<span class="hint">—</span>`}</td>
       <td class="paidcell">${r["Paid date"] ? `${shortD(r["Paid date"])}<span class="money">${money(r["Paid amount"])}</span>${r["Extra paid amount"] ? `<span class="money">+ ${money(r["Extra paid amount"])}</span>` : ""}` : isAutopaid(r) ? `${shortD(effDate(r))}<span class="money">${money(effAmt(r))}</span><div class="b-detail">autopay</div>` : "—"}${varText(r) ? `<div class="b-detail">${esc(varText(r))}</div>` : ""}${r["Needs reason"] === true ? `<div class="b-detail" style="color:var(--late-bg)">Pick a reason</div>` : r["Reason if different"] ? `<div class="b-detail">${esc(r["Reason if different"])}</div>` : ""}</td>
-      <td class="r"><div class="row-acts">${nb ? `<button class="btn small" data-act="go-friday">Enter balance</button>` : billActs(r, open)}</div></td>
+      <td class="r"><div class="row-acts">${nb ? `<button class="btn small" data-act="go-weekly">Enter balance</button>` : billActs(r, open)}</div></td>
     </tr>`;
     if (amtOpen && canSetAmount(r)) html += `<tr class="formrow"><td colspan="12">${amountForm(r)}</td></tr>`;
     else if (open && (recordOk(r) || canUnlock(r))) html += `<tr class="formrow"><td colspan="12">${payForm(r)}</td></tr>`;
@@ -260,7 +275,7 @@ function carriedBox(vm) {
   ${st ? `<p class="carried-foot">Total <b class="money">${money(st["Carried in"])}</b> · <b class="money">${money(st["Carried in unpaid"])}</b> still unpaid · ${n} bill${n === 1 ? "" : "s"}</p>` : ""}</div>`;
 }
 
-/* Under the Pay this Friday total: how "PNC until next payday" is worked out (Engine C7–C12 → tblExportMeta
+/* Under the "Pay this payday" total: how "PNC until next payday" is worked out (Engine C7–C12 → tblExportMeta
    startCash / anchor, tblCashLog, tblExportPlan). Every number is the workbook's; the lines tie out. */
 function cashMath(curPlan) {
   const bank = META.hasBankEntry === true ? DB.tblCashLog.filter(c => c.Date === META.anchor && isVal(c["PNC balance"])).at(-1) : null;
@@ -268,7 +283,7 @@ function cashMath(curPlan) {
   const moneyIn = curPlan ? +curPlan["Money in"] || 0 : 0, still = curPlan ? +curPlan["Total out"] || 0 : 0;
   const after = curPlan ? +curPlan["Cash after"] : null;
   if (after === null) return "";
-  const between = round2(after - (start + moneyIn - still));      // only when the PNC entry is older than this Friday
+  const between = round2(after - (start + moneyIn - still));      // only when the PNC entry is older than the current checkpoint
   const line = (sign, label, v, cls = "") => `<li class="${cls}"><span class="cm-sign">${sign}</span><span class="cm-label">${label}</span><span class="money">${money(v)}</span></li>`;
   return `<div class="cashmath" aria-label="How the expected PNC balance is worked out"><div class="cm-title">How we get there</div><ol>
     ${entered !== null ? line("", `PNC balance you entered · ${fmtD(META.anchor)}`, entered) + line("−", "Payments already marked paid since then", entered - start) : line("", "Opening cash (no PNC entry yet)", start)}
@@ -328,28 +343,27 @@ function drawCashBuild() {
 }
 function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw || 1))); const m = raw / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; }
 
-/* ---------------- Friday update */
-function viewFriday() {
-  const vm = state.vm, picker = fridayPicker(vm), i = fridayInfo(state.fri.date);
-  const lastBank = DB.tblCashLog.filter(c => c.Date && isVal(c["PNC balance"])).sort((a, b) => a.Date < b.Date ? 1 : -1)[0];
-  const futurePay = i.date && i.state === "future" ? paycheckForm(i.date) : "";
+/* ---------------- Weekly update (v4.4) */
+function viewWeekly() {
+  const vm = state.vm, picker = weekPicker(vm), i = weeklyInfo(state.wk.date);
+  const lastBank = latestPnc();
   let rows = "";
-  for (const grp of fridayGroups(i.cards)) {   // tblDebts row order; headings from FRIDAY_HEAD (Category now)
+  for (const grp of weeklyGroups(i.cards)) {   // tblDebts row order; headings from WEEKLY_HEAD (Category now)
     rows += `<tr class="group"><td colspan="7">${esc(grp.head)}</td></tr>`;
     for (const d of grp.items) {
       const cat = catOf(d), sv = i.saved[d.Name], prev = DB.tblCardLog.filter(l => l["Card or loan"] === d.Name && isVal(l.Balance) && l.Date < i.date).at(-1);
       rows += `<tr>
         <td><b>${esc(d.Name)}</b>${cat === "Balance Transfer" ? `<div class="hint">${esc(btPlanText(d))}</div>` : ""}</td>
         <td><span class="pill ${cat === "Active" ? "info" : "muted"}">${esc(cat)}</span></td>
-        <td class="r money">${prev ? money(prev.Balance) : "—"}<div class="hint">${prev ? shortD(prev.Date) : ""}</div></td>
-        <td>${fridayField(i, `bal-${d.DebtID}`, `${d.Name} balance`, sv ? sv.Balance : null, "0 if $0")}</td>
-        <td>${fridayField(i, `min-${d.DebtID}`, `${d.Name} minimum payment`, sv ? sv.Minimum : null, isVal(d["Latest minimum"]) ? `keep ${d["Latest minimum"]}` : "")}</td>
+        <td class="r money">${prev ? money(prev.Balance) : "—"}<div class="hint">${prev ? dmd(prev.Date) : ""}</div></td>
+        <td>${weeklyField(i, `bal-${d.DebtID}`, `${d.Name} balance`, sv ? sv.Balance : null, "0 if $0")}</td>
+        <td>${weeklyField(i, `min-${d.DebtID}`, `${d.Name} minimum payment`, sv ? sv.Minimum : null, isVal(d["Latest minimum"]) ? `keep ${d["Latest minimum"]}` : "")}</td>
         <td>${dueText(d["Due day"])}</td>
         <td class="hint">${esc(d.Flag || "")}</td></tr>`;
     }
   }
-  // Loans: read-only (balance comes from recorded payments) — no inputs, never saved by the Friday update.
-  for (const grp of fridayGroups(fridayLoans())) {
+  // Loans: read-only (balance comes from recorded payments) — no inputs, never saved by the weekly update.
+  for (const grp of weeklyGroups(weeklyLoans())) {
     rows += `<tr class="group"><td colspan="7">${esc(grp.head)} <small class="hint">read-only — the balance comes from recorded payments</small></td></tr>`;
     rows += grp.items.map(d => `<tr class="loan-ro">
         <td><b>${esc(d.Name)}</b></td>
@@ -361,29 +375,32 @@ function viewFriday() {
         <td class="hint">${esc(d.Flag || "")}</td></tr>`).join("");
   }
   return `${monthBar()}
+  ${lateBlock(false)}
   <section class="card card-pad">
-    <div class="card-head"><h2>Friday update</h2><span class="hint">Pick a pay period. Every Friday morning, before paying bills — every card, every Friday.</span></div>
+    <div class="card-head"><h2>Weekly update · ${esc(weeklyHeading(i))}</h2><span class="hint">Once a week (Saturday–Friday), before paying bills — usually Friday, or the day a paycheck lands. Every card, every week.</span></div>
+    ${checksBlock()}
     ${picker}
-    ${i.date ? fridayBanner(i) : ""}
-    ${futurePay ? `<div style="margin-top:12px">${futurePay}</div>` : ""}
+    ${i.date ? weeklyBanner(i) : ""}
+    ${i.state === "future" ? `<div style="margin-top:12px">${paycheckCard(i)}</div>` : ""}
   </section>
   ${state.detailed ? DB.tblDebts.filter(d => d.Name && catOf(d) === "Balance Transfer").map(d => `<section class="card card-pad"><div class="card-head"><h2>${esc(d.Name)} · payment plan</h2><span class="hint">Detailed view only · balance to plan ${money(d["Balance to plan"])} · ${d["Months left"]} payments to ${esc(promoLabel(d))}</span></div>${btForm(d)}</section>`).join("") : ""}
-  ${i.state !== "future" ? `<form class="card card-pad" data-form="friday">
+  ${i.state !== "future" ? `<form class="card card-pad" data-form="weekly">
+    ${weeklyDateField(i)}
     <div class="statgrid" style="margin:0 0 16px">
-      <div class="field">${esc(PNC_LABEL)}${fridayField(i, "bank", "PNC available balance", i.bank ? i.bank["PNC balance"] : null)}${midweekCard(i.bank)}</div>
+      <div class="field">${esc(PNC_LABEL)}${weeklyField(i, "bank", "PNC available balance", i.bank ? i.bank["PNC balance"] : null)}${midweekCard(i.bank)}</div>
       <div class="stat"><div class="l">Model expected today</div><div class="v">${money(META.expectedBankToday)}</div></div>
       <div class="stat"><div class="l">Latest PNC entry</div><div class="v">${lastBank ? money(lastBank["PNC balance"]) : "—"}</div><div class="hint">${lastBank ? fmtD(lastBank.Date) : "none yet"}</div></div>
     </div>
-    ${i.date && paychecksOn(i.date).length ? `<div class="pc-card"><div class="pc-head"><b>Paychecks on ${fmtD(i.date)}</b><span class="hint">Only if a paycheck was different — blank = expected.</span></div>${paycheckRows(i.date, i.editable)}</div>` : ""}
+    ${paycheckCard(i)}
     <div class="table-wrap"><table class="data">
-      <thead><tr><th>Card</th><th>Set as</th><th class="r">Before this Friday</th><th>Balance ${i.date ? shortD(i.date) : ""}</th><th>Minimum</th><th>Due</th><th>Note</th></tr></thead>
+      <thead><tr><th>Card</th><th>Set as</th><th class="r">Before this update</th><th>Balance ${i.date ? dmd(i.date) : ""}</th><th>Minimum</th><th>Due</th><th>Note</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    ${i.editable ? `<div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;align-items:center"><button class="btn primary" type="submit">Save Friday update</button><span class="hint">Saves every card you filled in, the PNC balance and any paycheck change, then locks them.</span></div>` : ""}
+    ${i.editable ? `<div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;align-items:center"><button class="btn primary" type="submit">Save weekly update</button><span class="hint">Saves every card you filled in, the PNC balance and any paycheck you confirmed for ${dmd(i.date)}, then locks them.</span></div>` : ""}
   </form>` : ""}
   <section class="card card-pad"><div class="card-head"><h2>Recent entries</h2></div>
-    <div class="table-wrap"><table class="data"><thead><tr><th>Date</th><th>Card</th><th class="r">Balance</th><th class="r">Minimum</th><th class="r">Spending since last week</th></tr></thead>
-    <tbody>${DB.tblCardLog.filter(l => isVal(l.Balance)).slice().reverse().slice(0, 30).map(l => `<tr><td>${shortD(l.Date)}</td><td>${esc(l["Card or loan"])}</td><td class="r money">${money(l.Balance)}</td><td class="r money">${money(l.Minimum)}</td><td class="r money">${isVal(l.Spending) ? money(l.Spending) : "—"}</td></tr>`).join("")}</tbody></table></div>
+    <div class="table-wrap"><table class="data"><thead><tr><th>Date</th><th>Card</th><th class="r">Balance</th><th class="r">Minimum</th><th class="r">Spending since the previous update</th></tr></thead>
+    <tbody>${DB.tblCardLog.filter(l => isVal(l.Balance)).slice().reverse().slice(0, 30).map(l => `<tr><td>${dmd(l.Date)}</td><td>${esc(l["Card or loan"])}</td><td class="r money">${money(l.Balance)}</td><td class="r money">${money(l.Minimum)}</td><td class="r money">${isVal(l.Spending) ? money(l.Spending) : "—"}</td></tr>`).join("")}</tbody></table></div>
   </section>`;
 }
 
@@ -399,11 +416,11 @@ function viewSpending() {
   const weeks = [...new Set(logs.map(l => l.Date))].sort();
   return `${monthBar()}
   <section class="card card-pad">
-    <div class="card-head"><h2>Card spending in ${monthName(vm, { month: "long" })}</h2><span class="hint">New charges = this Friday's balance − last Friday's + payments made in between</span></div>
+    <div class="card-head"><h2>Card spending in ${monthName(vm, { month: "long" })}</h2><span class="hint">New charges = this update's balance − the previous update's + payments made in between</span></div>
     ${rows.length ? `<div class="hbars">${rows.map(([c, v]) => `<div style="display:grid;grid-template-columns:minmax(120px,240px) minmax(0,1fr) 90px;gap:12px;align-items:center;margin:6px 0">
       <span>${esc(c)}</span><span style="height:14px;border-radius:0 4px 4px 0;background:var(--series-1);width:${Math.max(2, Math.abs(v) / max * 100)}%"></span><span class="money" style="text-align:right">${money(v)}</span></div>`).join("")}
       <p class="note">Total new card spending: <b class="money">${money(sum(rows, r => r[1]))}</b></p></div>`
-      : `<p class="empty">Spending shows up after two Friday updates for the same card. Enter balances every Friday and this fills in.</p>`}
+      : `<p class="empty">Spending shows up after two weekly updates for the same card. Enter balances every week and this fills in.</p>`}
   </section>
   <section class="card card-pad"><div class="card-head"><h2>Week by week</h2></div>
     ${weeks.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Card</th>${weeks.map(w => `<th class="r">${shortD(w)}</th>`).join("")}</tr></thead><tbody>
@@ -439,7 +456,7 @@ function viewBudget() {
     <div class="card-head"><h2>Month by month</h2><span class="hint">Bills budget vs. paid for each bill's month</span></div>
     <div class="legend"><span><i class="sw" style="background:var(--neutral-mark)"></i>Bills budget</span><span><i class="sw" style="background:var(--series-1)"></i>Bills paid</span></div>
     <div class="chart-wrap" id="trend"></div>
-    <div class="table-wrap"><table class="data" style="margin-top:12px"><thead><tr><th>Month</th><th class="r">Income</th><th class="r">Paid out (cash)</th><th class="r">Bills budget</th><th class="r">Bills paid</th><th class="r">Difference on paid bills</th><th class="r">Card spending</th><th class="r" title="PNC money spent between Fridays that isn't a recorded bill — shown on its own, not part of the bill totals">Mid-week spend</th><th>Closed</th></tr></thead><tbody>
+    <div class="table-wrap"><table class="data" style="margin-top:12px"><thead><tr><th>Month</th><th class="r">Income</th><th class="r">Paid out (cash)</th><th class="r">Bills budget</th><th class="r">Bills paid</th><th class="r">Difference on paid bills</th><th class="r">Card spending</th><th class="r" title="PNC money spent between weekly updates that isn't a recorded bill — shown on its own, not part of the bill totals">Mid-week spend</th><th>Closed</th></tr></thead><tbody>
       ${trendMonths().map(h => `<tr><td>${esc(h.Label)}</td><td class="r money">${money(h["Income planned"])}</td><td class="r money">${money(h["Paid out (cash)"])}</td><td class="r money">${money(h["Bills budget"])}</td><td class="r money">${money(h["Bills paid"])}</td><td class="r money">${h["Variance on paid bills"] ? money(h["Variance on paid bills"]) : "—"}</td><td class="r money">${money(h["Card spending"])}</td><td class="r money">${isVal(h["Mid-week spend"]) ? money(h["Mid-week spend"]) : "—"}</td><td>${esc(h.Closed)}</td></tr>`).join("")}
     </tbody></table></div>
   </section>`;
@@ -483,7 +500,7 @@ function storySteps(s) {
     ["Already paid last month", +s["Paid early last month"], "This month's bills paid early with last month's cash"],
     ["Next month's bills paid early", -s["Paid early for next month"], "Next month's bills paid from this month's cash"],
     ["One-off expenses", -s["Other expenses"], "Other Expenses tab"],
-    ["Everyday PNC spending", -s["Everyday spending"], "Spending between Fridays (from the Friday PNC balances)"],
+    ["Everyday PNC spending", -s["Everyday spending"], "Spending between weekly updates (from the weekly PNC balances)"],
   ].map(([label, v, why]) => ({ label, v: round2(v), why }));
 }
 /* Horizontal waterfall (HTML, so it reads on a phone): Planned left over → each step → Expected left over. */
@@ -664,7 +681,7 @@ function viewDebts() {
       </div>
       <div class="legend" style="margin-top:14px"><span><i class="sw" style="background:var(--series-1)"></i>Fixed ${money(bt["Fixed monthly payment"], 0)}/mo</span><span><i class="sw" style="background:var(--series-2)"></i>Payoff ${money(bt["Payoff payment"], 0)}/mo</span></div>
       <div class="chart-wrap" id="btChart"></div>
-      <p class="note">John changes the plan in Friday update ▸ Detailed view (or on the Debts tab). The plan follows whichever is set.</p>
+      <p class="note">John changes the plan in Weekly update ▸ Detailed view (or on the Debts tab). The plan follows whichever is set.</p>
     </div>
     <div class="card card-pad">
       <div class="card-head"><h2>${esc(dad.Name)}</h2><span class="hint">0% interest · ${money(original, 0)} original</span></div>
@@ -677,7 +694,7 @@ function viewDebts() {
       <div class="chart-wrap" id="dadChart" style="margin-top:12px"></div>
     </div>
   </section>
-  <section class="card card-pad"><div class="card-head"><h2>All cards</h2><span class="hint">Balances from the latest Friday update</span></div>
+  <section class="card card-pad"><div class="card-head"><h2>All cards</h2><span class="hint">Balances from the latest weekly update</span></div>
     <div class="table-wrap"><table class="data"><thead><tr><th>Card</th><th>Set as</th><th class="r">APR</th><th class="r">Balance</th><th class="r">Minimum</th><th class="r">Due day</th><th>Flag</th></tr></thead><tbody>
     ${DB.tblDebts.filter(d => d.Name && CARD_CATS.includes(catOf(d))).map(d => `<tr><td>${esc(d.Name)}</td><td><span class="pill ${catOf(d) === "Active" ? "info" : "muted"}">${esc(catOf(d))}</span></td><td class="r money">${d.APR === null ? "—" : (d.APR * 100).toFixed(2) + "%"}</td><td class="r money">${d["Latest balance"] === null ? "—" : money(d["Latest balance"])}</td><td class="r money">${money(d["Minimum used"])}</td><td class="r">${dueText(d["Due day"])}</td><td>${d.Flag ? `<span class="pill ${d.Flag === "Unexpected balance" ? "late" : "yellow"}">${esc(d.Flag)}</span>` : ""}</td></tr>`).join("")}
     </tbody></table></div></section>`;
@@ -720,8 +737,8 @@ function viewDetails() {
     ${DB.tblExportChecks.filter(c => isVal(c.Check)).map((c, i) => `<tr><td class="hint">${i + 1}</td><td>${esc(c.Check)}</td><td><span class="pill ${c.Result === "PASS" ? "paid" : c.Result === "WARN" ? "warn" : "late"}">${esc(c.Result)}</span></td><td class="hint">${esc(c["What to do"])}</td></tr>`).join("")}
     </tbody></table></div></section>
   <section class="card card-pad"><div class="card-head"><h2>Paycheck planner</h2><span class="hint">tblExportPlan · must-pays placed on the latest safe payday, then card extras from truly free cash</span></div>
-    <div class="table-wrap"><table class="data"><thead><tr><th>Payday</th><th class="r">Money in</th><th class="r">Must-pay out</th><th class="r">Card extras</th><th class="r">Total out</th><th class="r">Cash after</th><th>Below cushion</th><th class="r">Actual start</th><th class="r">Actual paid</th><th class="r">Actual cash after</th></tr></thead><tbody>
-    ${plan.map(p => `<tr><td>${fmtD(p.Payday)}</td><td class="r money">${money(p["Money in"])}</td><td class="r money">${money(p["Must-pay out"])}</td><td class="r money">${money(p["Card extras"])}</td><td class="r money">${money(p["Total out"])}</td><td class="r money">${money(p["Cash after"])}</td><td>${p["Below cushion"] === true ? `<span class="pill late">Yes</span>` : "No"}</td>${["Actual start", "Actual paid", "Actual cash after"].map(c => `<td class="r money">${isVal(p[c]) ? money(p[c]) : "—"}</td>`).join("")}</tr>`).join("")}
+    <div class="table-wrap"><table class="data"><thead><tr><th>Payday</th><th>Who</th><th class="r">Money in</th><th class="r">Must-pay out</th><th class="r">Card extras</th><th class="r">Total out</th><th class="r">Cash after</th><th>Below cushion</th><th class="r">Actual start</th><th class="r">Actual paid</th><th class="r">Actual cash after</th></tr></thead><tbody>
+    ${plan.map(p => `<tr><td>${dmd(p.Payday)}</td><td>${esc(whoOf(paydays.find(x => x.date === p.Payday) || { people: new Set() }).label)}</td><td class="r money">${money(p["Money in"])}</td><td class="r money">${money(p["Must-pay out"])}</td><td class="r money">${money(p["Card extras"])}</td><td class="r money">${money(p["Total out"])}</td><td class="r money">${money(p["Cash after"])}</td><td>${p["Below cushion"] === true ? `<span class="pill late">Yes</span>` : "No"}</td>${["Actual start", "Actual paid", "Actual cash after"].map(c => `<td class="r money">${isVal(p[c]) ? money(p[c]) : "—"}</td>`).join("")}</tr>`).join("")}
     </tbody></table></div>
     <p class="note">Start cash ${money(META.startCash)} as of ${fmtD(META.anchor)} (${META.hasBankEntry ? "your PNC entry" : "opening cash"}). Look-ahead ends ${fmtD(META.horizonEnd)}. Pay-ahead ${META.payAheadDays} days.</p></section>
   <section class="card card-pad"><div class="card-head"><h2>Card payments placed (highest APR first)</h2></div>
@@ -729,9 +746,13 @@ function viewDetails() {
     ${DB.tblExportCardPlan.filter(c => c.RowID).map(c => `<tr><td>${c.Block}</td><td class="mono-s">${esc(c.RowID)}</td><td class="r money">${money(c["Extra placed"])}</td><td>${esc(c["Pay-from text"])}</td></tr>`).join("") || `<tr><td colspan="4" class="hint">No card extras in the plan.</td></tr>`}
     </tbody></table></div></section>
   <section class="card card-pad"><div class="card-head"><h2>Data connection</h2><span class="pill info">Dashboard ${VERSION}</span></div>
-    <p class="note" style="margin:0">Source: <b>${source.kind === "sample" ? "sample snapshot (preview)" : source.kind === "dialog" ? "live workbook, through the Excel panel" : "live workbook"}</b>. Dashboard ${VERSION}, built for <b>Gielarowski Financial Model (v7).xlsx</b> (v4–v6 still work: v4/v5 without the saved payday plans, v6 without Money left PNC on). Reads tblExportMeta, tblExportPlan, tblExportCardPlan, tblExportHistory, tblExportCategory, tblExportChecks, tblExportStory, tblRegister, tblDebts, tblCardLog, tblCashLog, tblOther, tblPaychecks, tblMonths, tblDadHistory, tblDadSchedule, tblPlanLock and tblPaydayPlan (optional). Writes only: tblRegister payment input columns incl. Left PNC on (matched by RowID) where Record allowed = TRUE or to correct a saved payment — never an auto pay row; tblRegister[Statement amount] alone through Set amount (unpaid Variable bills; never marks paid or locks); tblCardLog / tblCashLog input columns, matched by date (a correction replaces that Friday's row; calculated columns are never written); tblPaychecks[Actual amount]; tblDebts[BT payment mode, Fixed monthly payment]; new rows in tblOther; tblMonths[Month closed?]; <b>tblPlanLock</b> and <b>tblPaydayPlan — new rows only</b> (values, never formulas; existing rows are never edited or deleted). Payments are refused until the PNC balance is saved for the latest payday on or before the payment date — or, for a payment dated after today, for today's payday.</p></section>
-  <section class="card card-pad"><div class="card-head"><h2>What's new in ${VERSION}</h2><span class="hint">For Gielarowski Financial Model (v7) · v4.3 Dec 1, 2026 · v4.2 and v4.1 Nov 13, 2026 · v4 Oct 31, 2026</span></div>
+    <p class="note" style="margin:0">Source: <b>${source.kind === "sample" ? "sample snapshot (preview)" : source.kind === "dialog" ? "live workbook, through the Excel panel" : "live workbook"}</b>. Dashboard ${VERSION}, built for <b>Gielarowski Financial Model (v9).xlsx</b> (v8 works the same; v4–v7 still load: no Actual date / Schedule on paychecks, so paycheck amounts are matched by person and deposit date there). Reads tblExportMeta, tblExportPlan, tblExportCardPlan, tblExportHistory, tblExportCategory, tblExportChecks, tblExportStory, tblRegister, tblDebts, tblCardLog, tblCashLog, tblOther, tblPaychecks, tblMonths, tblDadHistory, tblDadSchedule, tblPlanLock and tblPaydayPlan (optional). Writes only: tblRegister payment input columns incl. Left PNC on (matched by RowID) where Record allowed = TRUE or to correct a saved payment — never an auto pay row; tblRegister[Statement amount] alone through Set amount (unpaid Variable bills; never marks paid or locks); tblCardLog / tblCashLog input columns, matched by the entry date (+ card) — the actual day of the weekly update, never after today; saving the same date again replaces that date's row; calculated columns are never written; tblPaychecks[Actual amount, Actual date] matched by Person + Schedule + # (never by Deposit date); tblDebts[BT payment mode, Fixed monthly payment]; new rows in tblOther; tblMonths[Month closed?]; <b>tblPlanLock</b> and <b>tblPaydayPlan — new rows only</b> (values, never formulas; existing rows are never edited or deleted). Payments are refused until a PNC balance is saved dated on or after the latest payday on or before today (any day of the week).</p></section>
+  <section class="card card-pad"><div class="card-head"><h2>What's new in ${VERSION}</h2><span class="hint">For Gielarowski Financial Model (v9) · v4.4 Dec 13, 2026 · v4.3 Dec 1, 2026 · v4.2 and v4.1 Nov 13, 2026 · v4 Oct 31, 2026</span></div>
     <ol class="changes">
+      <li><b>v4.4 · Weekly update + semi-monthly pay.</b> The Friday update is now the <b>Weekly update</b> (Excel tab Weekly Update; table names unchanged). One update per Saturday–Friday week, on any day: the "Balances as of" date starts at today, can be an earlier day (a note asks for that day's balances) and never a future day. Saving the same date again replaces that date's entries; a later date in the same week is a newer entry and the latest one wins. The heading reads "Week of Sat m/d – Fri m/d" and the picker shows each week's status.</li>
+      <li><b>v4.4 · Paychecks on the update:</b> every paycheck that landed since your last update (both people, any weekday) with <b>Amount that landed</b> and <b>Date it landed</b> (tblPaychecks[Actual amount, Actual date]), plus "Same as expected". Saved by Person + Schedule + #, never by deposit date (John's semi-monthly checks move a business day at a time until confirmed). A paycheck with Status "LATE — not confirmed" gets a Confirm box on the Weekly update and This month screens and in the panel. The weekly-update, paycheck-since-last-update and late-paycheck warnings from the Checks tab show on the Weekly update screen.</li>
+      <li><b>v4.4 · Payment gate:</b> Record payment / Mark paid need a PNC balance dated on or after the latest payday on or before today — any day of the week ("Weekly update first"). Paydays come from tblPaychecks[Deposit date] where Amount used &gt; 0 — never from Fridays or +7/+14 days.</li>
+      <li><b>v4.4 · Paycheck plan:</b> one card per tblExportPlan row (24 rows in v8) plus the month's other paydays, labelled "Thu 12/10". Who can be "John only", "Stephanie only" or both; the first card can be your latest weekly update when it fell on a non-payday ("Weekly update"). The plan snapshot is saved when the weekly PNC balance is dated on or after the current checkpoint. Model details shows Who for each plan row.</li>
       <li><b>v4.3 · Pay bills early:</b> a payment can be dated after today (e.g. recorded Fri 11/27 for Fri 12/4) and only needs today's Friday PNC entry. The payment form adds <b>Money left PNC on</b> (tblRegister[Left PNC on], optional, on/before today and the date paid; blank = the bank hasn't taken it yet). The workbook counts the cash on the earlier of the two dates. Such rows show a blue dashed <b>Scheduled</b> badge; once the money has left PNC they count as paid (Paid filter, paid counts), otherwise they stay in To do. Clear payment / Undo also clear Left PNC on.</li>
       <li><b>v4.3 · Bills in due-date order:</b> the bill list (dashboard and panel) follows tblRegister[Sort] — no category headings; the category is a small tag after the bill name (Last month's bills in the carried-over colour).</li>
       <li><b>v4.3 · New Friday update groups:</b> cards come in the tblDebts row order under Active · Expected $0 Balance — type 0 to confirm · Balance Transfer, using tblDebts[Category now] (falls back to Expected category). A read-only <b>Loans</b> group (Personal Loan, Student Loans) shows the latest balance and due day — no inputs, not part of "All card balances entered". Due days read 1st, 2nd, 3rd … and "last day" for 31.</li>
@@ -763,7 +784,7 @@ document.addEventListener("click", async e => {
   const act = t.dataset.act, row = t.dataset.id ? reg().find(r => r.RowID === t.dataset.id) : null;
   if (act === "prev-month" || act === "next-month") { state.vm = addMonths(state.vm, act === "prev-month" ? -1 : 1); state.openRow = null; state.amtRow = null; state.cat = null; await refreshData(); render(); }
   if (act === "go-details") { state.view = "details"; render(); }
-  if (act === "go-friday") { state.view = "friday"; render(); }
+  if (act === "go-weekly" || act === "go-friday") { state.view = "weekly"; render(); window.scrollTo({ top: 0 }); }
   if (["open-row", "open-amount", "open-pay", "quick-pay", "unlock-row"].includes(act) && row && (isAutoBill(row) || (!recordOk(row) && !canUnlock(row)))) return;   // auto pay / not allowed: never written
   if (act === "open-row") { state.amtRow = null; state.openRow = state.openRow === row.RowID ? null : row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.querySelector("input").focus(); }
   if (act === "close-row") { state.openRow = null; render(); }
@@ -773,13 +794,12 @@ document.addEventListener("click", async e => {
   if (act === "quick-pay") { row._paidToday = true; await writeRow(row, { "Paid date": META.asOf, "Paid amount": +row["Payday amount"] }, `Marked ${esc(row.Bill)} paid · ${money(row["Payday amount"])} on ${shortD(META.asOf)}`); }
   if (act === "undo-row") { await writeRow(row, { "Paid date": null, "Paid amount": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`); }
   if (act === "unlock-row") { state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) { f.scrollIntoView({ block: "center" }); f.querySelector("input").focus(); } }
-  if (act === "pick-friday") { state.fri.date = t.dataset.date; state.fri.unlocked = false; render(); }
-  if (act === "unlock-friday") { state.fri.unlocked = true; render(); const x = document.querySelector('[data-form="friday"] input'); if (x) x.focus(); }
-  if (act === "lock-friday") { state.fri.unlocked = false; render(); }
+  if (act === "pick-week") { pickWeek(t.dataset.week); render(); }
+  if (act === "unlock-weekly") { state.wk.unlocked = true; render(); const x = document.querySelector('[data-form="weekly"] input[type="number"]'); if (x) x.focus(); }
+  if (act === "lock-weekly") { state.wk.unlocked = false; render(); }
   if (act === "clear-row") { state.openRow = null; await writeRow(row, { "Paid date": null, "Paid amount": null, "Extra paid date": null, "Extra paid amount": null, "Reason if different": null, ...leftPncClear() }, `Cleared the payment for ${esc(row.Bill)}`); }
   if (act === "open-pay") { state.view = "month"; state.openRow = row.RowID; render(); const f = document.querySelector(`[data-form="pay"]`); if (f) f.scrollIntoView({ block: "center" }); }
-  if (act === "pay-clear") await clearPaycheck(t.dataset.person, t.dataset.date);
-  if (act === "pay-unlock") { state.fri.payUnlocked = t.dataset.date; render(); }
+  if (act === "pay-clear") await clearPaycheck(JSON.parse(t.dataset.key));
   if (act === "bt-unlock") { state.btUnlocked = t.dataset.id; render(); }
   if (act === "bt-cancel") { state.btUnlocked = null; render(); }
   if (act === "drill") { state.cat = state.cat === t.dataset.cat ? null : t.dataset.cat; render(); }
@@ -794,8 +814,8 @@ document.addEventListener("submit", async e => {
   const f = e.target;
   if (f.dataset.form === "pay") await submitPay(f);
   if (f.dataset.form === "amount") await submitAmount(f);
-  if (f.dataset.form === "friday") await saveFriday(new FormData(f), fridayInfo(state.fri.date));
-  if (f.dataset.form === "paychecks") await savePaychecks(new FormData(f), f.dataset.date);
+  if (f.dataset.form === "weekly") await saveWeekly(new FormData(f), weeklyInfo(state.wk.date));
+  if (f.dataset.form === "latepay") await saveLatePay(f);
   if (f.dataset.form === "bt") await saveBT(f);
 });
 
@@ -828,8 +848,8 @@ const DialogSource = {
 
 /* ========================================================================= start */
 (async () => {
-  const want = location.hash.slice(1);
-  if (["month", "friday", "spending", "budget", "story", "debts", "details"].includes(want)) state.view = want;
+  const want = location.hash.slice(1) === "friday" ? "weekly" : location.hash.slice(1);   // #friday: older links still work
+  if (["month", "weekly", "spending", "budget", "story", "debts", "details"].includes(want)) state.view = want;
   if (want === "details") state.detailed = true;
   const inDialog = new URLSearchParams(location.search).get("host") === "dialog";
   if (inDialog && window.Office) {

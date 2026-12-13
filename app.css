@@ -141,10 +141,10 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 24px 64px; display: flex
 .plan-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
 .slot { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
 .slot-head { padding: 10px 14px; background: var(--series-1-head); color: #fff; display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
-.slot-head.single { background: var(--series-2-head); }
+.slot-head.single, .slot-head.p2 { background: var(--series-2-head); }
 .slot-head b { font-size: 14.5px; }
 .who { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
-.who.both, .who.single { background: rgba(255,255,255,.18); color: #fff; }
+.who.both, .who.single, .who.p1, .who.p2, .who.anchor { background: rgba(255,255,255,.18); color: #fff; }
 .slot table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .slot th { font-weight: 600; color: var(--ink-3); font-size: 11.5px; text-align: right; padding: 8px 14px 2px; }
 .slot th:first-child { text-align: left; }
@@ -225,7 +225,7 @@ tr.formrow td { background: var(--surface-2); }
 .field[hidden] { display: none !important; }
 /* Autopaid tag (autopay bill counted as paid on its due date) */
 .tag.auto { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; background: var(--info-bg); color: var(--info-ink); vertical-align: middle; white-space: nowrap; }
-/* Mid-week spend card (Friday update, from that Friday's tblCashLog row) */
+/* Mid-week spend card (Weekly update, from that date's tblCashLog row) */
 .mw-card { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line-soft); font-size: 12.5px; font-weight: 400; color: var(--ink-2); }
 .mw-card .money { color: var(--ink); }
 .mw-note { margin-top: 3px; font-weight: 600; }
@@ -457,7 +457,7 @@ table.bills td.amt.sug { font-weight: 600; }
 .p-bill-btn[aria-disabled="true"] { cursor: default; }
 .p-mini .pill.st { font-size: 10.5px; padding: 1px 6px; margin-left: 4px; }
 
-/* Pay this Friday: the cash math under the total */
+/* Pay this payday: the cash math under the total */
 .cashmath { padding: 10px 20px 14px; background: var(--surface-2); border-top: 1px dashed var(--line); font-size: 13px; }
 .cm-title { font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; margin-bottom: 4px; }
 .cashmath ol { list-style: none; margin: 0; padding: 0; max-width: 520px; }
@@ -601,8 +601,46 @@ td.over { background: var(--pal-over-bg); }
 .tag.grp.last { background: var(--pal-last-bg); color: var(--pal-last-ink); border-color: transparent; }
 /* "Money left PNC on" field hint */
 .field .fhint { font-size: 11px; font-weight: 500; color: var(--ink-3); }
-/* Friday update: read-only Loans group */
+/* Weekly update: read-only Loans group */
 .data tr.loan-ro td { color: var(--ink-2); }
 .data tr.group td small.hint { font-weight: 500; margin-left: 6px; }
 .p-ro-val { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; background: var(--surface-2); border-radius: 8px; padding: 6px 8px; font-size: 12px; }
 .p-ro-val b { font-weight: 600; color: var(--ink); }
+
+/* ===================================================================== v4.4 (Dec 13, 2026) — weekly update + semi-monthly pay */
+/* Paycheck plan: John only / Stephanie only / both / the weekly-update anchor (not a payday) */
+.slot-head.p1 { background: var(--pal-planned-ink); }
+.slot-head.anchor { background: var(--pal-help); }
+/* "Balances as of" date */
+.wk-date { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 16px; margin: 0 0 14px; }
+.wk-date input[type="date"] { width: 170px; }
+.wk-note { margin: 0; font-size: 12.5px; color: var(--ink-3); max-width: 640px; }
+.wk-note.other { color: var(--warn-ink); background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 8px; padding: 6px 10px; }
+.pane .wk-date { margin: 0; }
+.pane .wk-date .field, .pane .wk-date input[type="date"] { width: 100%; }
+.p-wk-head { margin: 10px 0 4px; }
+/* Weekly warnings from the Checks tab */
+.wk-checks { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+/* Paychecks on the update: who · amount · date · actions */
+.pc-row.dated { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr) 140px; }
+.pc-row.ro { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.pc-row input[type="date"] { font-family: var(--sans); }
+.pc-acts { display: flex; gap: 10px; align-items: center; padding-bottom: 8px; }
+.pc-who .pill { font-size: 10.5px; padding: 1px 7px; font-weight: 600; }
+.pc-who .pill.late { background: var(--pal-late-bg); color: var(--pal-late-ink); }
+.pc-who .pill.paid { background: var(--pal-paid-bg); color: var(--pal-paid-ink); }
+.pc-who .pill.warn { background: var(--pal-needs-bg); color: var(--pal-needs-ink); border: 0; }
+.pc-who .pill.muted { background: var(--chip-bg); color: var(--chip-ink); }
+.pane .pc-row.dated { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.pane .pc-row.dated .pc-who, .pane .pc-row.dated .pc-acts { grid-column: 1 / -1; }
+.pane .pc-row.ro { grid-template-columns: minmax(0, 1fr); }
+/* Late paycheck: Confirm box */
+.late-box { border: 1.5px solid var(--st-now-line); background: var(--st-now-bg); }
+.late-head { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; color: var(--st-now-ink); }
+.late-head .hint { color: var(--st-now-ink); opacity: .85; }
+.late-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px 12px; align-items: end; padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--st-now-line) 30%, transparent); }
+.late-row:first-of-type { border-top: 0; }
+.late-row input[type="date"] { font-family: var(--sans); }
+.pane .late-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.pane .late-row .pc-who, .pane .late-row .btn { grid-column: 1 / -1; }
+main#app > .late-box { margin-bottom: 14px; }
